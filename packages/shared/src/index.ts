@@ -1,17 +1,15 @@
 import { z } from "zod";
+import { boardMetadata, commentEvents, feedbackTargetsJson, httpUrl } from "./app";
+import { counter, id, sha256 } from "./primitives";
+
+export * from "./app";
+export { counter, id, sha256 } from "./primitives";
 
 export const ASSET_LIMIT = 15 * 1024 * 1024;
 export const REST_LIMIT = 16 * 1024 * 1024;
 export const WS_LIMIT = 2 * 1024 * 1024;
 export const BROADCAST_LIMIT = 1.5 * 1024 * 1024;
 
-export const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-export const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
-export const counter = z
-  .number()
-  .int()
-  .min(0)
-  .max(Number.MAX_SAFE_INTEGER - 1);
 const nonce = z.number().int().min(0).max(0xffffffff);
 const point = z.tuple([z.number().finite(), z.number().finite()]);
 const binding = z.object({ elementId: id }).passthrough();
@@ -304,10 +302,6 @@ export const agentBatch = z
     }
   });
 
-export const createBoard = z.object({
-  name: z.string().trim().min(1).max(128),
-  slug: id.optional(),
-});
 export const restoreBatch = z.object({ expectedRevision: counter, idempotencyKey: id });
 export const sessionRequest = z.object({ token: z.string().min(1).max(4096) });
 
@@ -323,18 +317,30 @@ export const envSchema = z.object({
   COOKIE_SECURE: z.enum(["auto", "true", "false"]).default("auto"),
   DATA_DIR: z.string().default("./data"),
   WEB_DIST: z.string().optional(),
+  PUBLIC_BASE_URL: httpUrl
+    .refine((value) => {
+      const url = new URL(value);
+      return !url.search && !url.hash;
+    }, "Public base URL cannot include a query or fragment")
+    .optional(),
+  FEEDBACK_TARGETS_JSON: feedbackTargetsJson.optional(),
 });
 
 const normalizedStoredElement = storedLiveElement.transform((el) => normalizeStoredElement(el));
 
-export const scene = z.object({
-  id,
-  slug: id,
-  name: z.string(),
-  revision: counter,
-  elements: z.array(normalizedStoredElement),
-  tombstones: z.array(tombstone),
-});
+export const scene = boardMetadata
+  .partial({
+    projectId: true,
+    description: true,
+    feedbackTargetId: true,
+    archivedAt: true,
+    createdAt: true,
+    updatedAt: true,
+  })
+  .extend({
+    elements: z.array(normalizedStoredElement),
+    tombstones: z.array(tombstone),
+  });
 export const ack = z.object({
   type: z.literal("ack"),
   batchId: id,
@@ -357,6 +363,7 @@ export const serverEvent = z.discriminatedUnion("type", [
     error: z.string(),
     batchId: id.optional(),
   }),
+  ...commentEvents,
 ]);
 export type Scene = z.infer<typeof scene>;
 export type BrowserBatch = z.infer<typeof browserBatch>;

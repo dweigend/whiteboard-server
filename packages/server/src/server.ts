@@ -1,13 +1,23 @@
 import { join } from "node:path";
 import {
   BROADCAST_LIMIT,
+  type CommentEvent,
   WS_LIMIT,
   agentBatch,
   browserBatch,
   counter,
   createBoard,
+  createComment,
+  createProject,
+  deleteProjectQuery,
   id,
+  listBoardsQuery,
+  listCommentsQuery,
+  patchBoard,
+  patchComment,
+  patchProject,
   restoreBatch,
+  retryFeedback,
   sessionRequest,
   sha256,
 } from "@whiteboard/shared";
@@ -17,9 +27,13 @@ import { ZodError, type ZodType } from "zod";
 import { Assets } from "./assets";
 import { createAuth } from "./auth";
 import { Boards } from "./boards";
-import { openDatabase } from "./database";
+import { Comments } from "./comments";
+import { lockDataDirectory, openDatabase } from "./database";
 import { HttpError } from "./errors";
+import { Feedback } from "./feedback";
+import { readFeedback } from "./feedback-upload";
 import { contentLength, withJson } from "./http-body";
+import { Projects } from "./projects";
 import { CommandQueue } from "./queue";
 
 type SocketData = {
@@ -81,17 +95,65 @@ function send(ws: Socket, text: string) {
 
 export function startServer(env: Record<string, string | undefined> = process.env) {
   const auth = createAuth(env);
+  const lock = lockDataDirectory(auth.config.DATA_DIR);
+  let db: ReturnType<typeof openDatabase> | undefined;
+  try {
+    db = openDatabase(auth.config.DATA_DIR);
+    return serve(auth, db, () => lock.close());
+  } catch (error) {
+    try {
+      db?.close();
+    } finally {
+      lock.close();
+    }
+    throw error;
+  }
+}
+
+function serve(
+  auth: ReturnType<typeof createAuth>,
+  db: ReturnType<typeof openDatabase>,
+  releaseLock: () => void,
+) {
   const { config } = auth;
-  const db = openDatabase(config.DATA_DIR);
-  const boards = new Boards(db);
+  const projects = new Projects(db);
+  const comments = new Comments(db);
+  const boards = new Boards(db, comments);
   const assets = new Assets(db, config.DATA_DIR);
+  const feedback = new Feedback(
+    db,
+    boards,
+    comments,
+    assets,
+    config.FEEDBACK_TARGETS_JSON ?? [],
+    config.PUBLIC_BASE_URL,
+  );
   const queue = new CommandQueue();
+  const dispatches = new Set<ReturnType<Feedback["dispatch"]>>();
   const sockets = new Map<string, Set<Socket>>();
   const app = new Hono<{ Bindings: Bindings }>();
   const reserve = (bytes: number) => queue.reserve(bytes);
 
   const syncMessage = (revision: number, batchId?: string) =>
     JSON.stringify({ type: "sync_required", revision, batchId });
+
+  async function dispatch(req: Request, stored: Parameters<Feedback["dispatch"]>[0]) {
+    const { timeoutMs } = feedback.target(stored.targetId);
+    // Allow for the outbound deadline and a possible wait for the next signing second.
+    server.timeout(req, Math.ceil(timeoutMs / 1000) + 3);
+    const result = feedback.dispatch(stored);
+    dispatches.add(result);
+    try {
+      return await result;
+    } finally {
+      dispatches.delete(result);
+    }
+  }
+
+  function broadcastComment(event: CommentEvent) {
+    const message = JSON.stringify(event);
+    for (const ws of sockets.get(event.boardId) ?? []) send(ws, message);
+  }
 
   function apply(board: string, commit: () => ReturnType<Boards["browser"]>, sender?: Socket) {
     return queue.run(board, () => {
@@ -112,6 +174,9 @@ export function startServer(env: Record<string, string | undefined> = process.en
         for (const ws of sockets.get(board) ?? []) {
           if (ws !== sender) send(ws, message);
         }
+      }
+      for (const comment of result.updatedComments) {
+        broadcastComment({ type: "comment:updated", boardId: board, comment });
       }
       return ack;
     });
@@ -151,16 +216,132 @@ export function startServer(env: Record<string, string | undefined> = process.en
     await next();
   });
 
-  app.post("/api/boards", async (c) =>
+  app.get("/api/projects", (c) => c.json(projects.list()));
+  app.post("/api/projects", (c) =>
     withJson(
       c.req.raw,
-      async (body) => {
-        const { name, slug } = parse(createBoard, body);
-        return c.json(boards.create(name, slug), 201);
+      (body) => c.json(projects.create(parse(createProject, body)), 201),
+      reserve,
+    ),
+  );
+  app.patch("/api/projects/:id", (c) =>
+    withJson(
+      c.req.raw,
+      (body) => c.json(projects.patch(parse(id, c.req.param("id")), parse(patchProject, body))),
+      reserve,
+    ),
+  );
+  app.delete("/api/projects/:id", (c) => {
+    const { force } = parse(deleteProjectQuery, c.req.query());
+    projects.remove(parse(id, c.req.param("id")), force ?? false);
+    return c.body(null, 204);
+  });
+
+  app.get("/api/boards", (c) => c.json(boards.list(parse(listBoardsQuery, c.req.query()))));
+  app.post("/api/boards", (c) =>
+    withJson(
+      c.req.raw,
+      (body) => {
+        const input = parse(createBoard, body);
+        if (input.feedbackTargetId) feedback.target(input.feedbackTargetId);
+        return c.json(boards.create(input), 201);
       },
       reserve,
     ),
   );
+  app.patch("/api/boards/:id", (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const board = parse(id, c.req.param("id"));
+        const input = parse(patchBoard, body);
+        if (input.feedbackTargetId) feedback.target(input.feedbackTargetId);
+        return c.json(await queue.run(board, () => boards.patch(board, input)));
+      },
+      reserve,
+    ),
+  );
+  app.delete("/api/boards/:id", async (c) => {
+    const board = parse(id, c.req.param("id"));
+    await queue.run(board, () => {
+      boards.remove(board);
+      for (const ws of sockets.get(board) ?? []) ws.close(4404, "Board deleted");
+    });
+    return c.body(null, 204);
+  });
+
+  app.get("/api/boards/:id/comments", (c) => {
+    const board = parse(id, c.req.param("id"));
+    boards.getBoard(board);
+    return c.json(comments.list(board, parse(listCommentsQuery, c.req.query()).resolved));
+  });
+  app.post("/api/boards/:id/comments", (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const board = parse(id, c.req.param("id"));
+        const input = parse(createComment, body);
+        const comment = await queue.run(board, () => {
+          boards.getBoard(board);
+          const comment = comments.create(board, input);
+          broadcastComment({ type: "comment:created", boardId: board, comment });
+          return comment;
+        });
+        return c.json(comment, 201);
+      },
+      reserve,
+    ),
+  );
+  app.patch("/api/boards/:id/comments/:commentId", (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const board = parse(id, c.req.param("id"));
+        const commentId = parse(id, c.req.param("commentId"));
+        const input = parse(patchComment, body);
+        const result = await queue.run(board, () => {
+          const { comment, updated } = comments.patch(board, commentId, input);
+          for (const entry of updated) {
+            broadcastComment({ type: "comment:updated", boardId: board, comment: entry });
+          }
+          return comment;
+        });
+        return c.json(result);
+      },
+      reserve,
+    ),
+  );
+  app.delete("/api/boards/:id/comments/:commentId", async (c) => {
+    const board = parse(id, c.req.param("id"));
+    const commentId = parse(id, c.req.param("commentId"));
+    await queue.run(board, () => {
+      const comment = comments.remove(board, commentId);
+      broadcastComment({ type: "comment:deleted", boardId: board, comment });
+    });
+    return c.body(null, 204);
+  });
+
+  app.get("/api/feedback-targets", (c) => c.json(feedback.metadata()));
+  app.get("/api/boards/:id/feedback", (c) => c.json(feedback.list(parse(id, c.req.param("id")))));
+  app.post("/api/boards/:id/feedback", async (c) => {
+    const board = parse(id, c.req.param("id"));
+    boards.getBoard(board);
+    const input = await readFeedback(c.req.raw, assets, reserve);
+    const stored = await queue.run(board, () => feedback.create(board, input));
+    const receipt = await dispatch(c.req.raw, stored);
+    return c.json(receipt, receipt.status === "delivered" ? 200 : 502);
+  });
+  app.post("/api/boards/:id/feedback/:deliveryId/retry", async (c) => {
+    const board = parse(id, c.req.param("id"));
+    const delivery = parse(id, c.req.param("deliveryId"));
+    if (c.req.raw.body) {
+      await withJson(c.req.raw, (body) => parse(retryFeedback, body), reserve, 1024);
+    }
+    const stored = await queue.run(board, () => feedback.retry(board, delivery));
+    const receipt = await dispatch(c.req.raw, stored);
+    return c.json(receipt, receipt.status === "delivered" ? 200 : 502);
+  });
+
   app.get("/api/boards/:id", (c) =>
     c.body(boards.readJson(parse(id, c.req.param("id"))), 200, {
       "Content-Type": "application/json",
@@ -249,9 +430,8 @@ export function startServer(env: Record<string, string | undefined> = process.en
     });
   });
 
-  let server: ReturnType<typeof Bun.serve>;
-  try {
-    server = Bun.serve<SocketData, Record<never, never>>({
+  function listen() {
+    return Bun.serve<SocketData, Record<never, never>>({
       hostname: config.HOST,
       port: config.PORT,
       maxRequestBodySize: 16 * 1024 * 1024,
@@ -284,11 +464,18 @@ export function startServer(env: Record<string, string | undefined> = process.en
         closeOnBackpressureLimit: true,
         open(ws) {
           const { board, revision } = ws.data;
+          let current: number;
+          try {
+            current = boards.getBoard(board).revision;
+          } catch (error) {
+            if (!(error instanceof HttpError) || error.status !== 404) throw error;
+            ws.close(4404, "Board deleted");
+            return;
+          }
           const peers = sockets.get(board) ?? new Set();
           peers.add(ws);
           sockets.set(board, peers);
           scheduleExpiry(ws);
-          const current = boards.getBoard(board).revision;
           if (revision !== current) send(ws, syncMessage(current));
         },
         async message(ws, wire) {
@@ -340,10 +527,10 @@ export function startServer(env: Record<string, string | undefined> = process.en
         },
       },
     });
-  } catch (error) {
-    db.close();
-    throw error;
   }
+
+  feedback.recover();
+  const server = listen();
 
   const gc = setInterval(() => {
     try {
@@ -353,16 +540,27 @@ export function startServer(env: Record<string, string | undefined> = process.en
     }
   }, 60_000);
 
+  let stopping: Promise<void> | undefined;
+  async function stop() {
+    clearInterval(gc);
+    for (const peers of sockets.values()) {
+      for (const ws of peers) ws.close(1001, "Server shutdown");
+    }
+    await server.stop(false);
+    await Promise.allSettled(dispatches);
+    try {
+      db.close();
+    } finally {
+      releaseLock();
+    }
+  }
+
   return {
     url: server.url,
     assets,
-    async stop() {
-      clearInterval(gc);
-      for (const peers of sockets.values()) {
-        for (const ws of peers) ws.close(1001, "Server shutdown");
-      }
-      await server.stop(false);
-      db.close();
+    stop() {
+      stopping ??= stop();
+      return stopping;
     },
   };
 }

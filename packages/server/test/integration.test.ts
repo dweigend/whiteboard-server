@@ -1,12 +1,27 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ASSET_LIMIT, REST_LIMIT, WS_LIMIT, ack, scene, serverEvent } from "@whiteboard/shared";
+import {
+  ASSET_LIMIT,
+  FEEDBACK_PNG_LIMIT,
+  REST_LIMIT,
+  WS_LIMIT,
+  ack,
+  boardComment,
+  boardMetadata,
+  feedbackDelivery,
+  feedbackEnvelope,
+  project,
+  scene,
+  serverEvent,
+} from "@whiteboard/shared";
 import type { Element } from "@whiteboard/shared";
-import { restoreBackup } from "../src/assets";
-import { databaseName } from "../src/database";
+import { Assets, restoreBackup } from "../src/assets";
+import { databaseName, openDatabase } from "../src/database";
+import { readFeedback } from "../src/feedback-upload";
 import { contentLength } from "../src/http-body";
 import { sniffImage } from "../src/image-header";
 import { startServer } from "../src/server";
@@ -70,6 +85,13 @@ function launch(directory: string, override: Record<string, string> = {}) {
     path,
     get,
     post,
+    patch: (route: string, body: unknown) =>
+      fetch(base + route, {
+        method: "PATCH",
+        headers: { ...token, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    remove: (route: string) => fetch(base + route, { method: "DELETE", headers: token }),
     snapshot: async () => scene.parse(await (await get()).json()),
   };
 }
@@ -912,4 +934,790 @@ test("agent raw restore against a tombstone requires a strictly higher version a
       })
     ).status,
   ).toBe(413);
+});
+
+test("projects and boards support hierarchy, search, archive and transactional deletion", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const projects = "/api/projects";
+  const boards = "/api/boards";
+  const createProject = async (slug: string, parentId?: string) =>
+    project.parse(await (await app.post(projects, { name: slug, slug, parentId })).json());
+  const parent = await createProject("studio");
+  const child = await createProject("studio", parent.id);
+  const elsewhere = await createProject("elsewhere");
+  const peer = await createProject("studio", elsewhere.id);
+  expect((await app.post(projects, { name: "Duplicate", slug: "studio" })).status).toBe(409);
+  expect((await app.patch(`${projects}/${parent.id}`, { parentId: child.id })).status).toBe(409);
+  expect((await app.patch(`${projects}/${child.id}`, { parentId: child.id })).status).toBe(409);
+  expect((await app.patch(`${projects}/${peer.id}`, { parentId: parent.id })).status).toBe(409);
+  expect(
+    project.parse(
+      await (
+        await app.patch(`${projects}/${child.id}`, {
+          name: "Child",
+          description: "Nested notes",
+        })
+      ).json(),
+    ),
+  ).toMatchObject({ name: "Child", description: "Nested notes", parentId: parent.id });
+  expect(await (await app.get(projects)).json()).toContainEqual(
+    expect.objectContaining({ id: parent.id, parentId: null }),
+  );
+
+  expect((await app.post(boards, { name: "Missing project", projectId: "unknown" })).status).toBe(
+    404,
+  );
+  expect(
+    (await app.post(boards, { name: "Unknown target", feedbackTargetId: "unknown" })).status,
+  ).toBe(400);
+  const board = boardMetadata.parse(
+    await (
+      await app.post(boards, {
+        name: "Roadmap",
+        slug: "plan",
+        description: "Überblick, 100%",
+        projectId: parent.id,
+      })
+    ).json(),
+  );
+  const path = `${boards}/${board.id}`;
+  expect((await app.post(boards, { name: "Duplicate", slug: "plan" })).status).toBe(409);
+  expect(scene.parse(await (await app.get(path)).json())).toMatchObject(board);
+  for (const q of ["road", "plan", "ÜBER", "100%"]) {
+    expect(
+      await (await app.get(`${boards}?projectId=${parent.id}&q=${encodeURIComponent(q)}`)).json(),
+    ).toEqual([board]);
+  }
+  expect(await (await app.get(`${boards}?projectId=${elsewhere.id}`)).json()).toEqual([]);
+  await Bun.sleep(5);
+  const archived = boardMetadata.parse(
+    await (await app.patch(path, { name: "Updated", archived: true })).json(),
+  );
+  expect(archived.archivedAt).toEqual(expect.any(Number));
+  expect(archived.updatedAt).toBeGreaterThan(board.updatedAt);
+  expect(await (await app.get(`${boards}?q=updated`)).json()).toEqual([]);
+  expect((await (await app.get(`${boards}?includeArchived=true`)).json())[0]).toEqual(archived);
+  expect((await app.get(`${boards}?includeArchived=yes`)).status).toBe(400);
+  expect(scene.parse(await (await app.get(path)).json())).toMatchObject(archived);
+  expect((await app.patch(path, { archived: false })).status).toBe(200);
+
+  expect((await app.remove(`${projects}/${elsewhere.id}?force=true`)).status).toBe(409);
+  expect((await app.remove(`${projects}/${parent.id}`)).status).toBe(409);
+  expect((await app.remove(`${projects}/${parent.id}?force=false`)).status).toBe(409);
+  expect((await app.remove(`${projects}/${parent.id}?force=true`)).status).toBe(204);
+  expect(scene.parse(await (await app.get(path)).json()).projectId).toBe("default");
+  expect(await (await app.get(projects)).json()).toContainEqual(
+    expect.objectContaining({ id: child.id, parentId: null }),
+  );
+  expect((await app.remove(`${projects}/${child.id}`)).status).toBe(204);
+  expect((await app.remove(`${projects}/default?force=true`)).status).toBe(409);
+  expect((await app.remove(app.path)).status).toBe(409);
+
+  const upload = await fetch(`${app.base}/api/assets`, {
+    method: "POST",
+    headers: token,
+    body: svg,
+  });
+  const image = (await upload.json()).sha256;
+  expect(
+    (
+      await app.post(`${path}/batches`, {
+        idempotencyKey: "create",
+        baseRevision: 0,
+        operations: [
+          { type: "image", id: "image", fileId: image },
+          { type: "box", id: "keep" },
+        ],
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await app.post(`${path}/batches`, {
+        idempotencyKey: "delete",
+        baseRevision: 1,
+        operations: [{ type: "delete", id: "image" }],
+      })
+    ).status,
+  ).toBe(200);
+  expect((await app.post(`${path}/comments`, { body: "Board notes" })).status).toBe(201);
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  const tables = [
+    "board_elements",
+    "board_tombstones",
+    "board_snapshots",
+    "board_assets",
+    "board_commands",
+    "board_layers",
+    "board_comments",
+  ];
+  for (const table of tables)
+    expect(db.query(`SELECT 1 FROM ${table} WHERE board_id = ?`).get(board.id)).not.toBeNull();
+  expect((await app.remove(path)).status).toBe(204);
+  expect((await app.get(path)).status).toBe(404);
+  for (const table of tables)
+    expect(db.query(`SELECT 1 FROM ${table} WHERE board_id = ?`).get(board.id)).toBeNull();
+  expect((await app.get(`/api/assets/${image}`)).status).toBe(200);
+  expect((await app.snapshot()).id).toBe("default");
+});
+
+test("comment CRUD and thread resolution broadcast canonical events to all peers", async () => {
+  const app = launch(await fixture());
+  const cookie = await browserIdentity(app.base);
+  const peers = [await connect(app.base, 0, cookie), await connect(app.base, 0, cookie)];
+  const comments = `${app.path}/comments`;
+  expect(
+    (await app.post(comments, { body: "bad", anchor: { type: "element", elementId: "missing" } }))
+      .status,
+  ).toBe(400);
+  expect((await app.post(comments, { body: "bad", threadId: "missing" })).status).toBe(404);
+  expect(
+    (await app.post(comments, { body: "bad", anchor: { type: "point", x: 0, y: null } })).status,
+  ).toBe(400);
+  const anchor = { type: "point", x: 5.5, y: -7.5 };
+  const root = boardComment.parse(
+    await (await app.post(comments, { author: "Reviewer", body: "Review this", anchor })).json(),
+  );
+  expect(root).toMatchObject({ anchor, author: "Reviewer", resolved: false, threadId: root.id });
+  expect((await app.post(comments, { body: "bad", threadId: root.id, anchor })).status).toBe(400);
+  const reply = boardComment.parse(
+    await (await app.post(comments, { body: "Reply", threadId: root.id })).json(),
+  );
+  expect(reply).toMatchObject({ anchor, threadId: root.id });
+  for (const peer of peers) {
+    for (const comment of [root, reply]) {
+      expect(await peer.next("comment:created")).toMatchObject({ boardId: "default", comment });
+    }
+  }
+
+  const commentPath = `${comments}/${reply.id}`;
+  const resolved = boardComment.parse(
+    await (await app.patch(commentPath, { body: "Edited", resolved: true })).json(),
+  );
+  expect(resolved).toMatchObject({ body: "Edited", resolved: true });
+  for (const peer of peers) {
+    const updates = [await peer.next("comment:updated"), await peer.next("comment:updated")];
+    expect(updates).toContainEqual(expect.objectContaining({ comment: resolved }));
+    expect(updates).toContainEqual(
+      expect.objectContaining({
+        comment: expect.objectContaining({ id: root.id, resolved: true, body: root.body }),
+      }),
+    );
+  }
+  expect(await (await app.get(`${comments}?resolved=false`)).json()).toEqual([]);
+  expect(await (await app.get(`${comments}?resolved=true`)).json()).toHaveLength(2);
+  expect((await app.remove(`${comments}/${root.id}`)).status).toBe(204);
+  for (const peer of peers) {
+    expect(await peer.next("comment:deleted")).toMatchObject({
+      boardId: "default",
+      comment: { id: root.id, threadId: root.id, resolved: true },
+    });
+  }
+  expect(await (await app.get(comments)).json()).toEqual([resolved]);
+  const later = boardComment.parse(
+    await (await app.post(comments, { body: "After deleting the root", threadId: root.id })).json(),
+  );
+  expect(later).toMatchObject({ anchor, threadId: root.id, resolved: true });
+  expect((await app.remove(`${comments}/missing`)).status).toBe(404);
+  expect((await app.snapshot()).revision).toBe(0);
+});
+
+for (const writer of ["browser", "agent", "restore"] as const) {
+  test(`${writer} deletion atomically orphans comments using the last element coordinates`, async () => {
+    const app = launch(await fixture());
+    await app.post(`${app.path}/batches`, {
+      idempotencyKey: "create",
+      baseRevision: 0,
+      operations: [{ type: "box", id: "shape", x: 9, y: 11 }],
+    });
+    const [restorePoint] = await (await app.get(`${app.path}/snapshots`)).json();
+    const [shape] = (await app.snapshot()).elements;
+    if (!shape) throw new Error("Missing test shape");
+    const comments = `${app.path}/comments`;
+    const peer = await connect(app.base, 1, await browserIdentity(app.base));
+    const comment = boardComment.parse(
+      await (
+        await app.post(comments, {
+          body: "Anchored",
+          anchorType: "element",
+          anchorElementId: shape.id,
+        })
+      ).json(),
+    );
+    expect(comment.anchor).toEqual({ type: "element", elementId: shape.id, x: 9, y: 11 });
+    await peer.next("comment:created");
+    const reply = boardComment.parse(
+      await (await app.post(comments, { body: "Reply", threadId: comment.threadId })).json(),
+    );
+    await peer.next("comment:created");
+    expect((await app.patch(`${comments}/${reply.id}`, { resolved: true })).status).toBe(200);
+    await peer.next("comment:updated");
+    await peer.next("comment:updated");
+    peer.send("move", 1, [{ ...shape, x: 77, y: -88, version: 2 }]);
+    await peer.next("ack");
+    if (writer === "browser") {
+      peer.send("delete", 2, [{ id: shape.id, version: 3, versionNonce: 0, isDeleted: true }]);
+      await peer.next("ack");
+    } else {
+      const result =
+        writer === "agent"
+          ? await app.post(`${app.path}/batches`, {
+              idempotencyKey: "delete",
+              baseRevision: 2,
+              operations: [{ type: "delete", id: shape.id }],
+            })
+          : await app.post(`${app.path}/snapshots/${restorePoint.id}/restore`, {
+              idempotencyKey: "restore",
+              expectedRevision: 2,
+            });
+      expect(result.status).toBe(200);
+      await peer.next("delta");
+    }
+    const ids = new Set([comment.id, reply.id]);
+    for (let count = 0; count < 2; count++) {
+      const event = await peer.next("comment:updated");
+      if (event.type !== "comment:updated") throw new Error("Missing orphan event");
+      expect(ids.delete(event.comment.id)).toBe(true);
+      expect(event.comment).toMatchObject({
+        anchor: { type: "element", elementId: shape.id, x: 77, y: -88 },
+        orphaned: true,
+        resolved: true,
+      });
+    }
+    expect((await app.snapshot()).elements).toEqual([]);
+    const stored = await (await app.get(comments)).json();
+    expect(stored).toHaveLength(2);
+    expect(stored.every((row: { orphaned: boolean }) => row.orphaned)).toBe(true);
+    const later = boardComment.parse(
+      await (await app.post(comments, { body: "Still anchored", threadId: comment.id })).json(),
+    );
+    expect(later).toMatchObject({
+      anchor: { type: "element", x: 77, y: -88 },
+      orphaned: true,
+      resolved: true,
+    });
+    await peer.next("comment:created");
+    peer.send("undo-delete", 3, [{ ...shape, x: 77, y: -88, version: 4 }]);
+    await peer.next("ack");
+    const restoredIds = new Set([comment.id, reply.id, later.id]);
+    for (let count = 0; count < 3; count++) {
+      const event = await peer.next("comment:updated");
+      if (event.type !== "comment:updated") throw new Error("Missing restored anchor event");
+      expect(restoredIds.delete(event.comment.id)).toBe(true);
+      expect(event.comment).toMatchObject({ orphaned: false, resolved: true });
+    }
+    const restored = boardComment.array().parse(await (await app.get(comments)).json());
+    expect(restored).toHaveLength(3);
+    expect(restored.every(({ orphaned }) => !orphaned)).toBe(true);
+  });
+}
+
+const feedbackPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j0XQAAAAASUVORK5CYII=",
+  "base64",
+);
+const hookKey = "fixture-signing-value";
+const sign = (value: string) => createHmac("sha256", hookKey).update(value).digest("hex");
+
+function receiver(handler: (req: Request) => Promise<Response> | Response) {
+  const instance = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
+  stop.push(() => instance.stop(true));
+  return instance.url.origin;
+}
+
+test("feedback dispatches multipart and JSON using retained PNGs and exact signed envelope bytes", async () => {
+  const directory = await fixture();
+  const captures: { media: string | null; headers: Headers; wire: string; png?: ArrayBuffer }[] =
+    [];
+  const hook = receiver(async (req) => {
+    const media = req.headers.get("content-type");
+    if (media === "application/json") {
+      captures.push({ media, headers: req.headers, wire: await req.text() });
+    } else {
+      const parts = await req.formData();
+      const png = parts.get("screenshot");
+      captures.push({
+        media,
+        headers: req.headers,
+        wire: String(parts.get("envelope")),
+        png: png instanceof File ? await png.arrayBuffer() : undefined,
+      });
+    }
+    return new Response(null, { status: 204 });
+  });
+  const app = launch(directory, {
+    PUBLIC_BASE_URL: "https://canvas.example/whiteboard",
+    FEEDBACK_TARGETS_JSON: JSON.stringify([
+      { id: "multipart", name: "Images", url: hook, secret: hookKey },
+      {
+        id: "json",
+        url: hook,
+        format: "json",
+        secret: hookKey,
+        signatureHeader: "X-Hook",
+        signaturePrefix: "v1=",
+      },
+    ]),
+  });
+  expect(await (await app.get("/api/feedback-targets")).json()).toEqual([
+    { id: "multipart", name: "Images", format: "multipart" },
+    { id: "json", name: "json", format: "json" },
+  ]);
+  const route = `${app.path}/feedback`;
+  expect((await app.post(route, { targetId: "unknown" })).status).toBe(400);
+  expect((await app.post(route, { url: hook, targetId: "json" })).status).toBe(400);
+  expect((await app.post(route, {})).status).toBe(400);
+  expect(
+    (await app.patch(app.path, { name: "Review plan", feedbackTargetId: "multipart" })).status,
+  ).toBe(200);
+  expect(
+    (
+      await app.post(`${app.path}/batches`, {
+        idempotencyKey: "diagram",
+        baseRevision: 0,
+        operations: [
+          { type: "box", id: "from", text: "Départ" },
+          { type: "box", id: "to", text: "Ziel", x: 400 },
+          {
+            type: "arrow",
+            id: "connector",
+            startId: "from",
+            endId: "to",
+            points: [
+              [0, 0],
+              [300, 5],
+            ],
+          },
+        ],
+      })
+    ).status,
+  ).toBe(200);
+  const c = boardComment.parse(
+    await (
+      await app.post(`${app.path}/comments`, {
+        body: "Ship?",
+        anchor: { type: "element", elementId: "from" },
+      })
+    ).json(),
+  );
+  await app.patch(`${app.path}/comments/${c.id}`, { resolved: true });
+
+  const multipart = new FormData();
+  multipart.set("payload", JSON.stringify({ note: "A \n B", selectedIds: ["from", "from"] }));
+  multipart.set("screenshot", new Blob([feedbackPng], { type: "image/png" }), "screen.png");
+  const postMultipart = (body: FormData) =>
+    fetch(app.base + route, { headers: token, method: "POST", body });
+  const sent = await postMultipart(multipart);
+  expect(sent.status).toBe(200);
+  const receipt = feedbackDelivery.parse(await sent.json());
+  const pngSha256 = new Bun.CryptoHasher("sha256").update(feedbackPng).digest("hex");
+  expect(receipt).toMatchObject({
+    status: "delivered",
+    targetId: "multipart",
+    httpStatus: 204,
+    pngSha256,
+    attempts: 1,
+  });
+
+  const json = await app.post(route, {
+    targetId: "json",
+    pngSha256,
+    note: "A \n B",
+    selectedIds: ["from"],
+  });
+  expect(json.status).toBe(200);
+  const second = feedbackDelivery.parse(await json.json());
+  expect(captures).toHaveLength(2);
+  expect(captures[0]?.media).toStartWith("multipart/form-data;");
+  expect(Buffer.from(captures[0]?.png ?? new ArrayBuffer(0))).toEqual(feedbackPng);
+  expect(captures[1]?.media).toBe("application/json");
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  for (const [result, record] of [
+    [receipt, captures[0]],
+    [second, captures[1]],
+  ] as const) {
+    if (!record) throw new Error("Missing HTTP capture");
+    const envelope = feedbackEnvelope.parse(JSON.parse(record.wire));
+    expect(envelope).toMatchObject({
+      deliveryId: result.deliveryId,
+      boardRevision: 1,
+      boardName: "Review plan",
+      boardUrl: "https://canvas.example/whiteboard/boards/default",
+      pngSha256,
+      screenshotUrl: `https://canvas.example/whiteboard/api/assets/${pngSha256}`,
+      note: "A \n B",
+      selectedIds: ["from"],
+      arrows: [
+        {
+          id: "connector",
+          from: { elementId: "from", text: "Départ" },
+          to: { elementId: "to", text: "Ziel" },
+        },
+      ],
+      comments: [{ threadId: c.id, resolved: true, orphaned: false, anchor: c.anchor }],
+    });
+    expect(envelope.items).toContainEqual(expect.objectContaining({ id: "from", text: "Départ" }));
+    expect(record.headers.get("X-Whiteboard-Delivery-Id")).toBe(result.deliveryId);
+    const timestamp = record.headers.get("X-Whiteboard-Timestamp");
+    expect(timestamp).toMatch(/^\d+$/);
+    expect(record.headers.get("X-Whiteboard-Signature")).toBe(
+      `sha256=${sign(`${timestamp}.${record.wire}`)}`,
+    );
+    expect(
+      db.query("SELECT envelope_json FROM feedback_deliveries WHERE id = ?").get(result.deliveryId),
+    ).toEqual({ envelope_json: record.wire });
+  }
+  expect(captures[1]?.headers.get("X-Hook")).toBe(`v1=${sign(captures[1]?.wire ?? "")}`);
+  const history = await (await app.get(route)).json();
+  expect(history).toEqual([second, receipt]);
+  expect(JSON.stringify(history)).not.toContain(hook);
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(0);
+  expect(Buffer.from(await (await app.get(`/api/assets/${pngSha256}`)).arrayBuffer())).toEqual(
+    feedbackPng,
+  );
+
+  multipart.set("screenshot", new Blob([svg], { type: "image/png" }), "wrong.png");
+  expect((await postMultipart(multipart)).status).toBe(400);
+  multipart.set(
+    "screenshot",
+    new Blob([feedbackPng, new Uint8Array(FEEDBACK_PNG_LIMIT)]),
+    "large.png",
+  );
+  expect((await postMultipart(multipart)).status).toBe(413);
+  expect(captures).toHaveLength(2);
+});
+
+test("feedback stores pending before sending, refuses redirects, retries unchanged and pins screenshots until deletion", async () => {
+  const directory = await fixture();
+  const attempts: {
+    wire: string;
+    timestamp: string | null;
+    signature: string | null;
+    pending: unknown;
+  }[] = [];
+  let redirected = 0;
+  const retryReceived = Promise.withResolvers<void>();
+  const finishRetry = Promise.withResolvers<void>();
+  const hook = receiver(async (req) => {
+    if (new URL(req.url).pathname === "/elsewhere") {
+      redirected++;
+      return new Response(null);
+    }
+    const wire = await req.text();
+    const id = req.headers.get("X-Whiteboard-Delivery-Id");
+    const pending = db
+      .query("SELECT status, attempts, envelope_json FROM feedback_deliveries WHERE id = ?")
+      .get(id);
+    attempts.push({
+      wire,
+      pending,
+      timestamp: req.headers.get("X-Whiteboard-Timestamp"),
+      signature: req.headers.get("X-Whiteboard-Signature"),
+    });
+    if (attempts.length === 1)
+      return new Response(null, { status: 302, headers: { Location: "/elsewhere" } });
+    retryReceived.resolve();
+    await finishRetry.promise;
+    return new Response(null, { status: 201 });
+  });
+  const app = launch(directory, {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([
+      { id: "hook", url: hook, format: "json", secret: hookKey },
+    ]),
+  });
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  const boardId = boardMetadata.parse(
+    await (await app.post("/api/boards", { name: "Before", feedbackTargetId: "hook" })).json(),
+  ).id;
+  const path = `/api/boards/${boardId}`;
+  const route = `${path}/feedback`;
+  const upload = await fetch(`${app.base}/api/assets`, {
+    method: "POST",
+    headers: token,
+    body: feedbackPng,
+  });
+  const { sha256 } = await upload.json();
+  const initial = await app.post(route, { pngSha256: sha256 });
+  expect(initial.status).toBe(502);
+  const failed = feedbackDelivery.parse(await initial.json());
+  expect(failed).toMatchObject({
+    status: "failed",
+    attempts: 1,
+    httpStatus: 302,
+    lastError: "Feedback target returned HTTP 302",
+  });
+  expect(redirected).toBe(0);
+  const first = attempts[0];
+  if (!first) throw new Error("Missing first attempt");
+  expect(first.pending).toEqual({ status: "pending", attempts: 1, envelope_json: first.wire });
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(0);
+  await app.patch(path, { name: "After", feedbackTargetId: null });
+  await app.post(`${path}/comments`, { body: "Newer comment" });
+  const retry = `${route}/${failed.deliveryId}/retry`;
+  const response = app.post(retry, {});
+  try {
+    await retryReceived.promise;
+    expect((await app.post(retry, {})).status).toBe(409);
+    expect((await app.remove(path)).status).toBe(409);
+    expect(await (await app.get(route)).json()).toMatchObject([
+      { deliveryId: failed.deliveryId, status: "pending", attempts: 2 },
+    ]);
+  } finally {
+    finishRetry.resolve();
+  }
+  const retried = await response;
+  expect(retried.status).toBe(200);
+  expect(feedbackDelivery.parse(await retried.json())).toMatchObject({
+    deliveryId: failed.deliveryId,
+    attempts: 2,
+    status: "delivered",
+    httpStatus: 201,
+    lastError: null,
+  });
+  const latest = attempts[1];
+  expect(latest?.wire).toBe(first.wire);
+  expect(latest?.pending).toEqual({ status: "pending", attempts: 2, envelope_json: first.wire });
+  expect(Number(latest?.timestamp)).toBeGreaterThan(Number(first.timestamp));
+  expect(latest?.signature).toBe(`sha256=${sign(`${latest?.timestamp}.${first.wire}`)}`);
+  expect((await app.post(retry, {})).status).toBe(409);
+  expect((await app.remove(path)).status).toBe(204);
+  expect(
+    db.query("SELECT 1 FROM feedback_deliveries WHERE id = ?").get(failed.deliveryId),
+  ).toBeNull();
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(1);
+});
+
+test("stale feedback revisions create no delivery and send no webhook", async () => {
+  let requests = 0;
+  const hook = receiver(() => {
+    requests++;
+    return new Response(null, { status: 204 });
+  });
+  const directory = await fixture();
+  const app = launch(directory, {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: hook }]),
+  });
+  expect(
+    (
+      await app.post(`${app.path}/batches`, {
+        idempotencyKey: "advance",
+        baseRevision: 0,
+        operations: [{ type: "box", id: "shape", x: 0, y: 0 }],
+      })
+    ).status,
+  ).toBe(200);
+  const route = `${app.path}/feedback`;
+  const response = await app.post(route, { targetId: "hook", expectedRevision: 0 });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ currentRevision: 1 });
+  expect(requests).toBe(0);
+  expect(await (await app.get(route)).json()).toEqual([]);
+  expect((await app.post(route, { targetId: "hook", expectedRevision: 1 })).status).toBe(200);
+  expect(requests).toBe(1);
+});
+
+test("feedback retains only the newest 50 completed deliveries and signs only with a secret", async () => {
+  const headers: Headers[] = [];
+  const hook = receiver((req) => {
+    headers.push(req.headers);
+    return new Response(null, { status: headers.length === 1 ? 500 : 204 });
+  });
+  const directory = await fixture();
+  const app = launch(directory, {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: hook, format: "json" }]),
+  });
+  const route = `${app.path}/feedback`;
+  const upload = await fetch(`${app.base}/api/assets`, {
+    method: "POST",
+    headers: token,
+    body: feedbackPng,
+  });
+  const { sha256 } = await upload.json();
+  const result = await app.post(route, { targetId: "hook", pngSha256: sha256 });
+  expect(result.status).toBe(502);
+  const first = feedbackDelivery.parse(await result.json());
+  expect(headers[0]?.get("X-Whiteboard-Delivery-Id")).toBe(first.deliveryId);
+  expect(headers[0]?.get("X-Whiteboard-Timestamp")).toBeNull();
+  expect(headers[0]?.get("X-Whiteboard-Signature")).toBeNull();
+
+  using db = new Database(join(directory, databaseName));
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(0);
+
+  const ids = [];
+  for (let count = 0; count < 50; count++) {
+    const response = await app.post(route, { targetId: "hook" });
+    expect(response.status).toBe(200);
+    ids.push(feedbackDelivery.parse(await response.json()).deliveryId);
+  }
+  expect(db.query("SELECT id FROM feedback_deliveries ORDER BY rowid").values()).toEqual(
+    ids.map((id) => [id]),
+  );
+  expect((await app.post(`${route}/${first.deliveryId}/retry`, {})).status).toBe(404);
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(1);
+});
+
+test("a second server cannot recover deliveries in an active data directory", async () => {
+  const received = Promise.withResolvers<string | null>();
+  const complete = Promise.withResolvers<void>();
+  const hook = receiver(async (req) => {
+    received.resolve(req.headers.get("X-Whiteboard-Delivery-Id"));
+    await complete.promise;
+    return new Response(null, { status: 204 });
+  });
+  const directory = await fixture();
+  const env = {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([
+      { id: "hook", url: hook, format: "json", secret: hookKey },
+    ]),
+  };
+  const app = launch(directory, env);
+  const route = `${app.path}/feedback`;
+  const delivery = app.post(route, { targetId: "hook" });
+  try {
+    const id = await received.promise;
+    expect(id).toBeTruthy();
+    expect(() => launch(directory, env)).toThrow("DATA_DIR is already in use");
+    expect(await (await app.get(route)).json()).toMatchObject([
+      { deliveryId: id, status: "pending", attempts: 1, lastError: null },
+    ]);
+  } finally {
+    complete.resolve();
+  }
+  expect((await delivery).status).toBe(200);
+  await app.shutdown();
+
+  const restarted = launch(directory, env);
+  expect(await (await restarted.get(route)).json()).toMatchObject([{ status: "delivered" }]);
+});
+
+test("startup marks interrupted deliveries failed and outbound timeouts are recorded", async () => {
+  const complete = Promise.withResolvers<void>();
+  const hook = receiver(async () => {
+    await complete.promise;
+    return new Response(null);
+  });
+  const directory = await fixture();
+  const env = {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "timeout", url: hook, timeoutMs: 50 }]),
+  };
+  const app = launch(directory, env);
+  const route = `${app.path}/feedback`;
+  let failed: ReturnType<typeof feedbackDelivery.parse>;
+  try {
+    const result = await app.post(route, { targetId: "timeout" });
+    expect(result.status).toBe(502);
+    failed = feedbackDelivery.parse(await result.json());
+    expect(failed).toMatchObject({
+      status: "failed",
+      lastError: "Feedback target timed out",
+      httpStatus: null,
+    });
+  } finally {
+    complete.resolve();
+  }
+
+  await app.shutdown();
+  {
+    using db = new Database(join(directory, databaseName));
+    db.run("UPDATE feedback_deliveries SET status = 'pending', last_error = NULL WHERE id = ?", [
+      failed.deliveryId,
+    ]);
+  }
+  const restarted = launch(directory, env);
+  expect(await (await restarted.get(route)).json()).toMatchObject([
+    {
+      deliveryId: failed.deliveryId,
+      status: "failed",
+      lastError: "Interrupted by server restart",
+      attempts: 1,
+    },
+  ]);
+  expect((await restarted.post(`${route}/${failed.deliveryId}/retry`, {})).status).toBe(200);
+});
+
+test("the metadata migration preserves a pre-M2 board and scene", async () => {
+  const directory = await fixture();
+  {
+    using db = new Database(join(directory, databaseName), { create: true });
+    db.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+      INSERT INTO schema_migrations VALUES (1), (2);
+      CREATE TABLE projects (id TEXT PRIMARY KEY, parent_id TEXT REFERENCES projects(id), slug TEXT NOT NULL, name TEXT NOT NULL);
+      INSERT INTO projects VALUES ('default', NULL, 'default', 'Default');
+      CREATE TABLE boards (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO boards VALUES ('default', 'default', 'default', 'Legacy board', 7);
+      CREATE TABLE board_layers (board_id TEXT NOT NULL REFERENCES boards(id), id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (board_id, id));
+      CREATE TABLE board_elements (board_id TEXT NOT NULL REFERENCES boards(id), id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (board_id, id));
+      CREATE TABLE board_tombstones (board_id TEXT NOT NULL REFERENCES boards(id), id TEXT NOT NULL, version INTEGER NOT NULL, versionNonce INTEGER NOT NULL, deletedAt INTEGER NOT NULL, deleted_revision INTEGER NOT NULL, PRIMARY KEY (board_id, id));
+      CREATE TABLE assets (sha256 TEXT PRIMARY KEY, mime TEXT NOT NULL, size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, uploaded_at INTEGER NOT NULL);
+    `);
+    db.run("INSERT INTO board_elements VALUES ('default', 'shape', ?)", [
+      JSON.stringify({
+        ...geometry,
+        id: "shape",
+        type: "rectangle",
+        version: 3,
+        versionNonce: 0,
+        isDeleted: false,
+      }),
+    ]);
+  }
+  const app = launch(directory);
+  expect(await app.snapshot()).toMatchObject({
+    id: "default",
+    slug: "default",
+    projectId: "default",
+    name: "Legacy board",
+    revision: 7,
+    description: "",
+    archivedAt: null,
+    feedbackTargetId: null,
+    createdAt: expect.any(Number),
+    elements: [{ id: "shape", version: 3 }],
+  });
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  expect(db.query("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([
+    { version: 1 },
+    { version: 2 },
+    { version: 3 },
+  ]);
+});
+
+test("multipart streams split delimiters and retains delimiter-like screenshot bytes", async () => {
+  const directory = await fixture();
+  using db = openDatabase(directory);
+  const assets = new Assets(db, directory);
+  const marker = "boundary";
+  const png = Buffer.concat([
+    feedbackPng,
+    Buffer.from(`\r\n--${marker}X-\r\n--${marker}\xad\xad`, "latin1"),
+  ]);
+  const wire = Buffer.concat([
+    Buffer.from(
+      `--${marker}\r\nContent-Disposition: form-data; name="screenshot"; filename="screen.png"\r\n\r\n`,
+    ),
+    png,
+    Buffer.from(
+      `\r\n--${marker}\r\nContent-Disposition: form-data; name="payload"\r\n\r\n{"note":"ä"}\r\n--${marker}--\r\n`,
+    ),
+  ]);
+  let offset = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= wire.length) controller.close();
+      else controller.enqueue(wire.subarray(offset, ++offset));
+    },
+  });
+  const result = await readFeedback(
+    new Request("http://localhost", {
+      method: "POST",
+      headers: { "Content-Type": `multipart/form-data; boundary="${marker}"` },
+      body,
+    }),
+    assets,
+    () => () => {},
+  );
+  expect(result.note).toBe("ä");
+  expect(result.pngSha256).toBe(new Bun.CryptoHasher("sha256").update(png).digest("hex"));
 });

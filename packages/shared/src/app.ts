@@ -1,0 +1,278 @@
+import { z } from "zod";
+import { counter, id, sha256 } from "./primitives";
+
+const name = z.string().trim().min(1).max(128);
+const description = z.string().max(4096);
+const timestamp = counter;
+const coordinate = z.number().finite();
+const booleanQuery = z.enum(["true", "false"]).transform((value) => value === "true");
+const changed = (value: object) => Object.keys(value).length > 0;
+
+export const project = z.object({
+  id,
+  parentId: id.nullable(),
+  slug: id,
+  name,
+  description,
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const createProject = z
+  .object({
+    name,
+    slug: id.optional(),
+    parentId: id.nullable().optional(),
+    description: description.optional(),
+  })
+  .strict();
+export const patchProject = createProject
+  .omit({ slug: true })
+  .partial()
+  .refine(changed, "Provide a change");
+// Force moves boards to the default project and promotes direct children to top-level projects.
+export const deleteProjectQuery = z.object({ force: booleanQuery.optional() }).strict();
+
+// Unassigned boards use the default project ID. Sending null as projectId moves a board there.
+export const boardMetadata = z.object({
+  id,
+  projectId: id,
+  slug: id,
+  name: z.string(),
+  description,
+  feedbackTargetId: id.nullable(),
+  archivedAt: timestamp.nullable(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+  revision: counter,
+});
+export const createBoard = z
+  .object({
+    name,
+    slug: id.optional(),
+    projectId: id.nullable().optional(),
+    description: description.optional(),
+    feedbackTargetId: id.nullable().optional(),
+  })
+  .strict();
+export const patchBoard = createBoard
+  .omit({ slug: true })
+  .extend({ archived: z.boolean().optional() })
+  .partial()
+  .refine(changed, "Provide a change");
+export const listBoardsQuery = z
+  .object({
+    projectId: id.optional(),
+    includeArchived: booleanQuery.optional(),
+    q: z.string().trim().max(128).optional(),
+  })
+  .strict();
+export type Project = z.infer<typeof project>;
+export type BoardMetadata = z.infer<typeof boardMetadata>;
+
+const boardAnchor = z.object({ type: z.literal("board") }).strict();
+const pointAnchor = z.object({ type: z.literal("point"), x: coordinate, y: coordinate }).strict();
+const inputAnchor = z.discriminatedUnion("type", [
+  boardAnchor,
+  pointAnchor,
+  z.object({ type: z.literal("element"), elementId: id }).strict(),
+]);
+export const commentAnchor = z.discriminatedUnion("type", [
+  boardAnchor,
+  pointAnchor,
+  z.object({ type: z.literal("element"), elementId: id, x: coordinate, y: coordinate }).strict(),
+]);
+const noInlineBase64 = (value: string) => !/data:[^,\s]{0,255};base64,/i.test(value);
+const commentAuthor = name.refine(noInlineBase64, "Inline Base64 data is forbidden");
+const commentBody = z
+  .string()
+  .trim()
+  .min(1)
+  .max(8192)
+  .refine(noInlineBase64, "Inline Base64 data is forbidden");
+export const boardComment = z.object({
+  id,
+  boardId: id,
+  threadId: id,
+  anchor: commentAnchor,
+  orphaned: z.boolean(),
+  author: commentAuthor,
+  body: commentBody,
+  resolved: z.boolean(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+const newComment = z
+  .object({ author: commentAuthor.default("Operator"), body: commentBody })
+  .strict();
+const nestedComment = newComment
+  .extend({ threadId: id.optional(), anchor: inputAnchor.optional() })
+  .refine((value) => !(value.threadId && value.anchor), "Replies inherit the thread anchor");
+const flatComment = z
+  .discriminatedUnion("anchorType", [
+    newComment.extend({ anchorType: z.literal("board") }),
+    newComment.extend({ anchorType: z.literal("point"), anchorX: coordinate, anchorY: coordinate }),
+    newComment.extend({ anchorType: z.literal("element"), anchorElementId: id }),
+  ])
+  .transform((value) => {
+    const { author, body, anchorType } = value;
+    let anchor: z.output<typeof inputAnchor>;
+    switch (anchorType) {
+      case "board":
+        anchor = { type: anchorType };
+        break;
+      case "point":
+        anchor = { type: anchorType, x: value.anchorX, y: value.anchorY };
+        break;
+      case "element":
+        anchor = { type: anchorType, elementId: value.anchorElementId };
+        break;
+    }
+    return { author, body, anchor, threadId: undefined };
+  });
+export const createComment = z.union([nestedComment, flatComment]);
+// Resolution applies to every comment in the thread. Body edits affect only the addressed comment.
+export const patchComment = z
+  .object({
+    body: commentBody.optional(),
+    resolved: z.boolean().optional(),
+  })
+  .strict()
+  .refine(changed, "Provide a change");
+export const listCommentsQuery = z.object({ resolved: booleanQuery.optional() }).strict();
+
+const commentEventPayload = { boardId: id, comment: boardComment };
+export const commentEvents = [
+  z.object({ type: z.literal("comment:created"), ...commentEventPayload }),
+  z.object({ type: z.literal("comment:updated"), ...commentEventPayload }),
+  z.object({ type: z.literal("comment:deleted"), ...commentEventPayload }),
+] as const;
+export const commentEvent = z.discriminatedUnion("type", commentEvents);
+export type BoardComment = z.infer<typeof boardComment>;
+export type CommentEvent = z.infer<typeof commentEvent>;
+export type CommentAnchor = z.infer<typeof commentAnchor>;
+
+export const FEEDBACK_PNG_LIMIT = 10 * 1024 * 1024;
+export const FEEDBACK_PAYLOAD_LIMIT = 128 * 1024;
+export const httpUrl = z
+  .string()
+  .url()
+  .refine((value) => {
+    const url = URL.canParse(value) ? new URL(value) : undefined;
+    return !!url && /^https?:\/\//i.test(value) && !url.username && !url.password;
+  }, "Expected an HTTP(S) URL without credentials");
+
+export const feedbackTarget = z.object({
+  id,
+  name,
+  format: z.enum(["multipart", "json"]),
+});
+const headerName = z
+  .string()
+  .regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/)
+  .max(128);
+const reservedHeader =
+  /^(?:x-whiteboard-.*|content-.*|host|connection|transfer-encoding|upgrade|expect|trailer|te|keep-alive|proxy-.*)$/i;
+export const feedbackTargetConfig = feedbackTarget
+  .extend({
+    name: name.optional(),
+    format: feedbackTarget.shape.format.default("multipart"),
+    url: httpUrl,
+    secret: z.string().min(1).max(4096).optional(),
+    signatureHeader: headerName
+      .refine((value) => !reservedHeader.test(value), "Reserved header")
+      .optional(),
+    signaturePrefix: z
+      .string()
+      .regex(/^[\x20-\x7e]*$/)
+      .max(128)
+      .optional(),
+    timeoutMs: z.number().int().min(1).max(120_000).default(15_000),
+  })
+  .strict();
+export const feedbackTargetsJson = z
+  .string()
+  .transform((value, ctx): unknown => {
+    try {
+      return JSON.parse(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Expected a JSON array of feedback targets" });
+      return z.NEVER;
+    }
+  })
+  .pipe(
+    z
+      .array(feedbackTargetConfig)
+      .refine(
+        (targets) => new Set(targets.map(({ id }) => id)).size === targets.length,
+        "Feedback target IDs must be unique",
+      ),
+  );
+
+export const sendFeedback = z
+  .object({
+    targetId: id.optional(),
+    expectedRevision: counter.optional(),
+    note: z.string().max(8192).default(""),
+    selectedIds: z
+      .array(id)
+      .max(4096)
+      .default([])
+      .transform((ids) => [...new Set(ids)]),
+    pngSha256: sha256.optional(),
+  })
+  .strict();
+export const retryFeedback = z.object({}).strict();
+export const feedbackItem = z.object({
+  id,
+  type: z.string(),
+  text: z.string().nullable(),
+  x: coordinate,
+  y: coordinate,
+  width: coordinate.nonnegative(),
+  height: coordinate.nonnegative(),
+});
+const endpoint = z.object({ elementId: id, text: z.string().nullable() });
+export const feedbackArrow = feedbackItem.extend({
+  type: z.literal("arrow"),
+  from: endpoint.nullable(),
+  to: endpoint.nullable(),
+});
+export const feedbackThread = z.object({
+  threadId: id,
+  anchor: commentAnchor,
+  orphaned: z.boolean(),
+  resolved: z.boolean(),
+  comments: z.array(boardComment),
+});
+export const feedbackEnvelope = z.object({
+  schemaVersion: z.literal(1),
+  deliveryId: id,
+  createdAt: timestamp,
+  boardId: id,
+  boardName: z.string(),
+  boardUrl: httpUrl.nullable(),
+  boardRevision: counter,
+  note: z.string(),
+  selectedIds: z.array(id),
+  items: z.array(feedbackItem),
+  arrows: z.array(feedbackArrow),
+  comments: z.array(feedbackThread),
+  pngSha256: sha256.nullable(),
+  screenshotUrl: httpUrl.nullable(),
+});
+export const feedbackDelivery = z.object({
+  deliveryId: id,
+  boardId: id,
+  targetId: id,
+  status: z.enum(["pending", "delivered", "failed"]),
+  attempts: counter,
+  httpStatus: z.number().int().min(100).max(599).nullable(),
+  lastError: z.string().nullable(),
+  pngSha256: sha256.nullable(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export type FeedbackTarget = z.infer<typeof feedbackTarget>;
+export type FeedbackTargetConfig = z.infer<typeof feedbackTargetConfig>;
+export type FeedbackEnvelope = z.infer<typeof feedbackEnvelope>;
+export type FeedbackDelivery = z.infer<typeof feedbackDelivery>;

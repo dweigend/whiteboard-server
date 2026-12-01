@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import {
   type Ack,
   type AgentBatch,
+  type BoardComment,
+  type BoardMetadata,
   type BrowserBatch,
   type Element,
   type LiveElement,
@@ -12,12 +14,18 @@ import {
   repairReferences,
   winsLww,
 } from "@whiteboard/shared";
+import type { createBoard, listBoardsQuery, patchBoard } from "@whiteboard/shared";
 import { generateKeyBetween } from "fractional-indexing";
+import type { z } from "zod";
+import type { Comments } from "./comments";
 import { compile, nextVersion } from "./dsl";
 import { HttpError } from "./errors";
+import { rootProjectId } from "./projects";
 
-type Board = Omit<Scene, "elements" | "tombstones">;
-type Commit = { ack: Ack; delta: Element[]; changed: boolean };
+const fields = `id, name, slug, revision, project_id AS projectId, description,
+  feedback_target_id AS feedbackTargetId, archived_at AS archivedAt,
+  created_at AS createdAt, updated_at AS updatedAt`;
+type Commit = { ack: Ack; delta: Element[]; changed: boolean; updatedComments: BoardComment[] };
 
 function assetOf(el?: Element) {
   return el && !el.isDeleted && el.type === "image" ? el.fileId : null;
@@ -69,36 +77,124 @@ class SceneCache {
 export class Boards {
   private cache = new SceneCache();
 
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    private readonly comments: Comments,
+  ) {
     db.transaction(() => {
       db.run(
-        "INSERT OR IGNORE INTO boards VALUES ('default', 'default', 'default', 'Whiteboard', 0)",
+        `INSERT OR IGNORE INTO boards (id, project_id, slug, name, created_at, updated_at)
+        VALUES ('default', 'default', 'default', 'Whiteboard', ?, ?)`,
+        [Date.now(), Date.now()],
       );
       db.run("INSERT OR IGNORE INTO board_layers VALUES ('default', 'default', 'Default')");
     })();
   }
 
-  create(name: string, slug: string = crypto.randomUUID()): Board {
+  create(input: z.output<typeof createBoard>) {
     const id = crypto.randomUUID();
-    this.db.transaction(() => {
+    const { name, slug = id, description = "", feedbackTargetId = null } = input;
+    const project = input.projectId ?? rootProjectId;
+    return this.db.transaction(() => {
+      this.checkProject(project);
       if (this.db.query("SELECT 1 FROM boards WHERE slug = ?").get(slug)) {
         throw new HttpError(409, "Board slug already exists");
       }
-      this.db.run("INSERT INTO boards VALUES (?, 'default', ?, ?, 0)", [id, slug, name]);
+      const now = Date.now();
+      this.db.run(
+        `INSERT INTO boards
+        (id, project_id, slug, name, description, feedback_target_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, project, slug, name, description, feedbackTargetId, now, now],
+      );
       this.db.run("INSERT INTO board_layers VALUES (?, 'default', 'Default')", [id]);
+      return this.getBoard(id);
     })();
-    return { id, name, slug, revision: 0 };
+  }
+
+  private checkProject(id: string) {
+    if (!this.db.query("SELECT 1 FROM projects WHERE id = ?").get(id)) {
+      throw new HttpError(404, "Project not found");
+    }
+  }
+
+  list({ projectId, includeArchived, q }: z.output<typeof listBoardsQuery>) {
+    const rows = this.db
+      .query<BoardMetadata, [string | null, string | null, number]>(`
+      SELECT ${fields} FROM boards WHERE (? IS NULL OR project_id = ?)
+      AND (? = 1 OR archived_at IS NULL) ORDER BY updated_at DESC, id
+    `)
+      .all(projectId ?? null, projectId ?? null, Number(includeArchived ?? false));
+    const query = q?.toLowerCase();
+    return query
+      ? rows.filter(({ name, slug, description }) =>
+          [name, slug, description].some((value) => value.toLowerCase().includes(query)),
+        )
+      : rows;
+  }
+
+  patch(id: string, input: z.output<typeof patchBoard>) {
+    return this.db.transaction(() => {
+      const old = this.getBoard(id);
+      const {
+        name = old.name,
+        description = old.description,
+        feedbackTargetId = old.feedbackTargetId,
+      } = input;
+      const projectId =
+        input.projectId === undefined ? old.projectId : (input.projectId ?? rootProjectId);
+      this.checkProject(projectId);
+      const now = Date.now();
+      const archivedAt =
+        input.archived === undefined
+          ? old.archivedAt
+          : input.archived
+            ? (old.archivedAt ?? now)
+            : null;
+      this.db.run(
+        `UPDATE boards SET project_id = ?, name = ?, description = ?, feedback_target_id = ?,
+        archived_at = ?, updated_at = ? WHERE id = ?`,
+        [projectId, name, description, feedbackTargetId, archivedAt, now, id],
+      );
+      return this.getBoard(id);
+    })();
+  }
+
+  remove(id: string) {
+    this.db.transaction(() => {
+      this.getBoard(id);
+      if (id === "default") throw new HttpError(409, "The default board cannot be deleted");
+      if (
+        this.db
+          .query("SELECT 1 FROM feedback_deliveries WHERE board_id = ? AND status = 'pending'")
+          .get(id)
+      ) {
+        throw new HttpError(409, "A feedback delivery is in progress");
+      }
+      for (const table of [
+        "board_elements",
+        "board_tombstones",
+        "board_snapshots",
+        "board_assets",
+        "board_commands",
+        "board_layers",
+      ]) {
+        this.db.run(`DELETE FROM ${table} WHERE board_id = ?`, [id]);
+      }
+      this.db.run("DELETE FROM boards WHERE id = ?", [id]);
+    })();
+    this.cache.remove(id);
   }
 
   getBoard(id: string) {
     const board = this.db
-      .query<Board, [string]>("SELECT id, name, slug, revision FROM boards WHERE id = ?")
+      .query<BoardMetadata, [string]>(`SELECT ${fields} FROM boards WHERE id = ?`)
       .get(id);
     if (!board) throw new HttpError(404, "Board not found");
     return board;
   }
 
-  private read(board: Board): Scene {
+  read(board: BoardMetadata): Scene {
     const elements = this.db
       .query<{ payload: string }, [string]>(
         "SELECT payload FROM board_elements WHERE board_id = ? ORDER BY json_extract(payload, '$.index'), id",
@@ -111,15 +207,25 @@ export class Boards {
       )
       .all(board.id)
       .map((el): Tombstone => ({ ...el, isDeleted: true }));
-    return { ...board, elements, tombstones };
+    return {
+      id: board.id,
+      slug: board.slug,
+      name: board.name,
+      revision: board.revision,
+      elements,
+      tombstones,
+    };
   }
 
   readJson(id: string) {
     const cached = this.cache.get(id);
-    if (cached !== undefined) return cached;
-    const json = JSON.stringify(this.read(this.getBoard(id)));
-    this.cache.add(id, json);
-    return json;
+    const board = this.getBoard(id);
+    // Always read metadata from SQLite. Project moves can change it without a scene mutation.
+    if (cached !== undefined) return cached + JSON.stringify(board).slice(1);
+    const { elements, tombstones } = this.read(board);
+    const prefix = `${JSON.stringify({ elements, tombstones }).slice(0, -1)},`;
+    this.cache.add(id, prefix);
+    return prefix + JSON.stringify(board).slice(1);
   }
 
   snapshots(id: string) {
@@ -251,6 +357,7 @@ export class Boards {
           },
           delta: [],
           changed: false,
+          updatedComments: [],
         };
       }
       const live = new Map(scene.elements.map((el) => [el.id, el]));
@@ -333,10 +440,25 @@ export class Boards {
       }
 
       if (channel === "agent") this.saveSnapshot(scene);
-      for (const el of updated.values()) this.write(board, el, current.get(el.id));
+      const updatedComments: BoardComment[] = [];
+      for (const el of updated.values()) {
+        const prior = current.get(el.id);
+        this.write(board, el, prior);
+        if (el.isDeleted && prior && !prior.isDeleted) {
+          for (const comment of this.comments.orphan(board, prior)) updatedComments.push(comment);
+        } else if (prior?.isDeleted && !el.isDeleted) {
+          for (const comment of this.comments.restoreAnchor(board, el.id)) {
+            updatedComments.push(comment);
+          }
+        }
+      }
       const revision = scene.revision + (updated.size || channel === "restore" ? 1 : 0);
       if (revision !== scene.revision) {
-        this.db.run("UPDATE boards SET revision = ? WHERE id = ?", [revision, board]);
+        this.db.run("UPDATE boards SET revision = ?, updated_at = ? WHERE id = ?", [
+          revision,
+          Date.now(),
+          board,
+        ]);
       }
       const relevant = new Set([...submitted.map(({ id }) => id), ...updated.keys()]);
       const canonicalElements = [...relevant].flatMap((id) => {
@@ -358,7 +480,12 @@ export class Boards {
         key,
         JSON.stringify({ accepted, relevant: [...relevant] }),
       ]);
-      return { ack, delta: [...updated.values()], changed: revision !== scene.revision };
+      return {
+        ack,
+        delta: [...updated.values()],
+        changed: revision !== scene.revision,
+        updatedComments,
+      };
     })();
     this.cache.remove(board);
     return result;

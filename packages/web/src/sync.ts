@@ -1,13 +1,15 @@
 import {
   type Ack,
   type BrowserBatch,
+  type CommentEvent,
   type Element,
   REST_LIMIT,
   WS_LIMIT,
   ack,
-  element,
+  liveElement,
   scene,
   serverEvent,
+  tombstone,
   winsLww,
 } from "@whiteboard/shared";
 
@@ -21,7 +23,10 @@ export class RequestError extends Error {
 }
 
 export async function request(url: string, init?: RequestInit) {
-  const response = await fetch(url, init);
+  const response = await fetch(url, init).catch((error: unknown) => {
+    if (init?.signal?.aborted) throw error;
+    throw new RequestError(0, "The server can't be reached. Check your connection.");
+  });
   if (!response.ok) {
     const body = await response.json().catch(() => undefined);
     throw new RequestError(
@@ -60,18 +65,38 @@ function order(a: Element, b: Element) {
 type EditorScene = { elements: readonly Element[]; protectedIds: ReadonlySet<string> };
 type Edit = { element: Element; baseRevision: number };
 type Flight = { batch: BrowserBatch; wire: string; bytes: number };
-type Status = "Connecting…" | "Reconnecting…" | "Saving…" | "Connected";
+export type Status = "Connecting…" | "Reconnecting…" | "Saving…" | "Connected";
+
+export type SyncHandlers = {
+  read: () => EditorScene;
+  apply: (entries: readonly Element[], changed: boolean) => void;
+  ready: () => void;
+  connected: () => void;
+  status: (status: Status) => void;
+  revision: (revision: number) => void;
+  comment: (event: CommentEvent) => void;
+  /** The board does not exist, or was deleted while open. */
+  missing: () => void;
+  connectionError: (error: unknown) => void;
+  editError: (error: unknown) => void;
+};
+
+function awaitsUpload(el: Element) {
+  return !el.isDeleted && el.type === "image" && !el.fileId;
+}
 
 export class BoardSync {
   private canonical = new Map<string, Element>();
   private pending = new Map<string, Edit>();
   private knownDeleted = new Map<string, number>();
+  /** Elements that failed local validation, with the signature that failed. */
+  private rejected = new Map<string, string>();
   private discarded = new Set<string>();
   private deferred = new Set<string>();
   private visible = new Map<string, string>();
   private flight?: Flight;
   private socket?: WebSocket;
-  private revision = 0;
+  private currentRevision = 0;
   private stopped = false;
   private loading = true;
   private locked = false;
@@ -86,14 +111,18 @@ export class BoardSync {
 
   constructor(
     private readonly url: string,
-    private readonly read: () => EditorScene,
-    private readonly apply: (entries: readonly Element[], changed: boolean) => void,
-    private readonly ready: () => void,
-    private readonly status: (status: Status) => void,
-    private readonly connectionError: (error: unknown) => void,
-    private readonly editError: (error: unknown) => void,
-    private readonly onConnected: () => void,
+    private readonly on: SyncHandlers,
   ) {}
+
+  /** The latest server revision that was applied to the board. */
+  get revision() {
+    return this.currentRevision;
+  }
+
+  private set revision(revision: number) {
+    this.currentRevision = revision;
+    this.on.revision(revision);
+  }
 
   async start() {
     if (this.stopped || this.locked || this.connecting) return;
@@ -105,16 +134,27 @@ export class BoardSync {
       await this.refresh();
       if (!this.stopped && !this.locked) this.connect();
     } catch (error) {
-      this.report(error);
-      this.scheduleReconnect();
+      if (error instanceof RequestError && error.status === 404) {
+        this.close();
+      } else {
+        this.report(error);
+        this.scheduleReconnect();
+      }
     } finally {
       this.connecting = false;
     }
   }
 
+  private close() {
+    if (this.stopped) return;
+    this.stop();
+    this.on.missing();
+  }
+
   resume() {
     this.locked = false;
     this.retries = 0;
+    this.on.status("Connecting…");
     void this.start();
   }
 
@@ -125,18 +165,18 @@ export class BoardSync {
       clearTimeout(this.retryTimer);
       this.socket?.close();
     }
-    this.connectionError(error);
+    this.on.connectionError(error);
   }
 
   reportEdit(error: unknown) {
     if (this.stopped) return;
     if (error instanceof RequestError && error.status === 401) this.report(error);
-    else this.editError(error);
+    else this.on.editError(error);
   }
 
   private scheduleReconnect() {
     if (this.stopped || this.locked) return;
-    this.status(this.loading ? "Connecting…" : "Reconnecting…");
+    this.on.status(this.loading ? "Connecting…" : "Reconnecting…");
     this.retryTimer = setTimeout(
       () => void this.start(),
       Math.min(250 * 2 ** this.retries++, 5000),
@@ -151,13 +191,52 @@ export class BoardSync {
     this.socket?.close();
   }
 
-  get unsaved() {
+  private get saving() {
     return this.pending.size > 0 || this.flight !== undefined;
+  }
+
+  get unsaved() {
+    return !this.stopped && (this.saving || this.rejected.size > 0);
+  }
+
+  get hasDeferred() {
+    return !this.stopped && this.deferred.size > 0;
+  }
+
+  /** Loads the latest board. Does nothing while disconnected, because reconnecting does it too. */
+  resync() {
+    this.enqueue(async () => {
+      if (this.connected) await this.refresh();
+    });
+    return this.work;
+  }
+
+  /**
+   * Saves local edits now. Returns false if an edit can't be saved, if a remote
+   * update is still deferred behind an active gesture, or if the server has not
+   * confirmed all edits in time.
+   */
+  async flush(timeout = 5000) {
+    const cutoff = Date.now() + timeout;
+    while (!this.stopped) {
+      this.capture();
+      if (this.deferred.size) this.render();
+      clearTimeout(this.sendTimer);
+      this.sendTimer = undefined;
+      this.transmit();
+      if (!this.unsaved && !this.deferred.size && !this.on.read().elements.some(awaitsUpload))
+        return true;
+      // Waiting does not fix a rejected edit.
+      if (!this.saving && this.rejected.size) return false;
+      if (this.locked || Date.now() >= cutoff) return false;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return true;
   }
 
   private render() {
     if (this.stopped) return;
-    const { elements: current, protectedIds } = this.read();
+    const { elements: current, protectedIds } = this.on.read();
     const local = new Map(current.map((el) => [el.id, el]));
     const merged = new Map(this.canonical);
     const overlay = (el: Element, baseRevision: number) => {
@@ -213,7 +292,7 @@ export class BoardSync {
       if (!this.deferred.has(id)) this.discarded.delete(id);
     }
     const ordered = [...result.values()].sort(order);
-    this.apply(
+    this.on.apply(
       ordered,
       ordered.length !== current.length || ordered.some((el, index) => el !== current[index]),
     );
@@ -221,14 +300,23 @@ export class BoardSync {
 
   capture() {
     if (this.loading || this.stopped) return;
-    const { elements, protectedIds } = this.read();
+    const { elements, protectedIds } = this.on.read();
+    if (this.rejected.size) {
+      // Drop entries that were edited, replaced by a remote change, or removed.
+      const stamps = new Map(elements.map((el) => [el.id, signature(el)]));
+      for (const [id, stamp] of this.rejected) {
+        if (stamps.get(id) !== stamp) this.rejected.delete(id);
+      }
+    }
     for (const el of elements) {
       const stamp = signature(el);
       if (this.visible.get(el.id) === stamp) continue;
-      if (!el.isDeleted && el.type === "image" && !el.fileId) continue;
+      if (awaitsUpload(el)) continue;
       this.visible.set(el.id, stamp);
-      const checked = element.safeParse(el);
+      // Unlike the combined schema, these report the actual problem.
+      const checked = (el.isDeleted ? tombstone : liveElement).safeParse(el);
       if (!checked.success) {
+        this.rejected.set(el.id, stamp);
         this.reportEdit(new Error(checked.error.issues[0]?.message ?? "Invalid drawing element"));
         continue;
       }
@@ -250,7 +338,7 @@ export class BoardSync {
       queueMicrotask(() => this.render());
     }
     if (this.pending.size && !this.sendTimer) {
-      if (!this.locked) this.status("Saving…");
+      if (!this.locked) this.on.status("Saving…");
       this.sendTimer = setTimeout(() => {
         this.sendTimer = undefined;
         this.transmit();
@@ -269,7 +357,7 @@ export class BoardSync {
     this.render();
     if (this.loading) {
       this.loading = false;
-      this.ready();
+      this.on.ready();
     }
   }
 
@@ -286,8 +374,8 @@ export class BoardSync {
         if (this.stopped || socket !== this.socket || socket.readyState !== WebSocket.OPEN) return;
         this.retries = 0;
         this.connected = true;
-        this.onConnected();
-        this.status(this.unsaved ? "Saving…" : "Connected");
+        this.on.connected();
+        this.on.status(this.saving ? "Saving…" : "Connected");
         this.transmit(true);
       });
     };
@@ -296,7 +384,9 @@ export class BoardSync {
       this.enqueue(async () => {
         if (socket !== this.socket) return;
         const event = serverEvent.parse(JSON.parse(data));
-        if (event.type === "ack") {
+        if ("comment" in event) {
+          this.on.comment(event);
+        } else if (event.type === "ack") {
           await this.accept(event);
         } else if (event.type === "delta") {
           if (event.revision <= this.revision) return;
@@ -324,6 +414,10 @@ export class BoardSync {
       if (this.stopped || socket !== this.socket) return;
       clearTimeout(this.ackTimer);
       this.connected = false;
+      if (code === 4404) {
+        this.close();
+        return;
+      }
       if (code === 4401) {
         this.report(new RequestError(401, reason || "Session expired"));
         return;
@@ -383,7 +477,7 @@ export class BoardSync {
       }
       if (!batch.elements.length) {
         this.render();
-        this.status("Connected");
+        this.on.status("Connected");
         if (this.pending.size) this.transmit();
         return;
       }
@@ -422,11 +516,13 @@ export class BoardSync {
   }
 
   private async rejectFlight(error: unknown) {
+    if (this.stopped) return;
     clearTimeout(this.ackTimer);
     this.discardFlight();
     this.reportEdit(error);
     await this.refresh();
-    this.status(this.pending.size ? "Saving…" : "Connected");
+    if (this.stopped) return;
+    this.on.status(this.pending.size ? "Saving…" : "Connected");
     this.transmit();
   }
 
@@ -439,11 +535,12 @@ export class BoardSync {
   }
 
   private async accept(response: Ack) {
-    if (this.flight?.batch.batchId !== response.batchId) return;
+    if (this.stopped || this.flight?.batch.batchId !== response.batchId) return;
     clearTimeout(this.ackTimer);
     this.capture();
     if (response.revision > this.revision + (response.replayed ? 0 : 1)) {
       await this.refresh(response.accepted);
+      if (this.stopped) return;
     } else {
       if (response.revision >= this.revision) {
         this.revision = response.revision;
@@ -453,7 +550,7 @@ export class BoardSync {
       this.discardFlight(response.accepted);
       this.render();
     }
-    this.status(this.pending.size ? "Saving…" : "Connected");
+    this.on.status(this.pending.size ? "Saving…" : "Connected");
     this.transmit();
   }
 

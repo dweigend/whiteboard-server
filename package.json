@@ -9,7 +9,7 @@
     "format": "biome format --write .",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "verify:browser": "bun run scripts/browser-sync.ts",
+    "verify:browser": "bun run scripts/browser-sync.ts && bun run scripts/browser-app.ts",
     "check:hygiene": "bun run scripts/check-hygiene.ts",
     "check:licenses": "bun run scripts/check-licenses.ts",
     "verify": "bun run check:hygiene && bun run check:licenses && bun run lint && bun run typecheck && bun run test"

@@ -30,6 +30,7 @@
       "name": "@whiteboard/web",
       "dependencies": {
         "@excalidraw/excalidraw": "0.18.1",
+        "@excalidraw/mermaid-to-excalidraw": "2.2.2",
         "@whiteboard/shared": "workspace:*",
         "react": "19.1.1",
         "react-dom": "19.1.1",

@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { cp, mkdir, mkdtemp, open, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { ASSET_LIMIT, sha256 } from "@whiteboard/shared";
+import { ASSET_LIMIT, FEEDBACK_PNG_LIMIT, sha256 } from "@whiteboard/shared";
 import { assetDirectory, databaseName } from "./database";
 import { HttpError } from "./errors";
 import { HEADER_LIMIT, sniffImage } from "./image-header";
@@ -107,9 +107,23 @@ export class Assets {
     return { asset, file: Bun.file(join(this.blobs, hash)) };
   }
 
-  async upload(stream: ReadableStream<Uint8Array> | null, length?: number): Promise<Asset> {
-    if (length !== undefined && length > ASSET_LIMIT)
-      throw new HttpError(413, "Asset exceeds 15 MiB");
+  screenshot(hash: string) {
+    const result = this.get(hash);
+    if (result.asset.mime !== "image/png") throw new HttpError(400, "Screenshot must be a PNG");
+    if (result.asset.size > FEEDBACK_PNG_LIMIT)
+      throw new HttpError(413, "Screenshot exceeds 10 MiB");
+    return result;
+  }
+
+  async upload(
+    stream: ReadableStream<Uint8Array> | null,
+    length?: number,
+    pngOnly = false,
+  ): Promise<Asset> {
+    const limit = pngOnly ? FEEDBACK_PNG_LIMIT : ASSET_LIMIT;
+    const tooLarge = () =>
+      new HttpError(413, pngOnly ? "Screenshot exceeds 10 MiB" : "Asset exceeds 15 MiB");
+    if (length !== undefined && length > limit) throw tooLarge();
     if (!stream) throw new HttpError(400, "Image body required");
     const path = join(this.temp, crypto.randomUUID());
     const file = await open(path, "wx", 0o600);
@@ -123,7 +137,7 @@ export class Assets {
         const { value, done } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > ASSET_LIMIT) throw new HttpError(413, "Asset exceeds 15 MiB");
+        if (size > limit) throw tooLarge();
         const prefix = value.subarray(0, HEADER_LIMIT - used);
         header.set(prefix, used);
         used += prefix.byteLength;
@@ -134,6 +148,8 @@ export class Assets {
         }
       }
       const metadata = sniffImage(header.subarray(0, used), size);
+      if (pngOnly && metadata.mime !== "image/png")
+        throw new HttpError(400, "Screenshot must be a PNG");
       const asset = { ...metadata, size, sha256: hash.digest("hex") };
       await file.sync();
       const destination = join(this.blobs, asset.sha256);
@@ -158,7 +174,9 @@ export class Assets {
     if (this.paused) return 0;
     const expired = this.db
       .query<{ sha256: string }, [number]>(`SELECT sha256 FROM assets a
-      WHERE uploaded_at < ? AND NOT EXISTS (SELECT 1 FROM board_assets b WHERE b.sha256 = a.sha256)`)
+      WHERE uploaded_at < ?
+      AND NOT EXISTS (SELECT 1 FROM board_assets b WHERE b.sha256 = a.sha256)
+      AND NOT EXISTS (SELECT 1 FROM feedback_deliveries d WHERE d.screenshot_sha256 = a.sha256)`)
       .all(now - uploadGrace);
     for (const { sha256 } of expired) {
       this.db.run("DELETE FROM assets WHERE sha256 = ?", [sha256]);

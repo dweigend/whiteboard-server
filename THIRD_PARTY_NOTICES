@@ -5,11 +5,13 @@ Whiteboard Server is licensed under the MIT License.
 | Runtime component | Version | License |
 | --- | --- | --- |
 | Excalidraw | 0.18.1 | MIT |
+| mermaid-to-excalidraw | 2.2.2 | MIT |
+| Mermaid | 11.17.2 | MIT |
 | React and React DOM | 19.1.1 | MIT |
 | Hono | 4.12.29 | MIT |
 | Zod | 3.25.76 | MIT |
 | fractional-indexing | 3.2.0 | CC0-1.0 |
-| Roboto Latin Regular (Google, via @fontsource/roboto) | v30 (4.5.8) | Apache-2.0 |
+| Roboto Latin Regular and Medium (Google, via @fontsource/roboto) | v30 (4.5.8) | Apache-2.0 |
 
 The web build emits the license notices for bundled packages and Roboto at
 `/assets/licenses.txt`. The server image includes the notices distributed with
@@ -17,10 +19,28 @@ its installed dependencies. The installation audit checks transitive and
 build-time dependencies. DOMPurify is used under its Apache-2.0 option.
 The web build uses the upstream MIT texts checked into
 `packages/web/src/licenses/` for Radix Primitives and react-remove-scroll-bar
-releases that omit the notice from npm. The upstream Excalidraw fonts and
-optional Mermaid feature are excluded from
-the web bundle. The installation pins the optional Mermaid dependency
-Delaunator to its ISC-only 4.0.1 dependency tree.
+releases that omit the notice from npm, and the MIT text from the fastdom
+1.0.12 readme. The upstream Excalidraw fonts are excluded from the web bundle.
+The installation pins the Mermaid dependency Delaunator to its ISC-only 4.0.1
+dependency tree.
+
+Mermaid loads on demand. Its published files already contain these packages,
+which the installation audit cannot see. Their texts come from the matching npm
+releases and are checked into `packages/web/src/licenses/`. The web build reads
+the source comments in the published files and fails if an embedded package
+version has no reviewed text.
+
+| Embedded component | Version | License |
+| --- | --- | --- |
+| Langium | 4.2.1 | MIT |
+| Chevrotain, with its gast, regexp-to-ast and utils packages | 11.1.2 | Apache-2.0 |
+| chevrotain-allstar | 0.3.1 | MIT |
+| lodash-es | 4.17.23 and 4.18.1 | MIT |
+| vscode-jsonrpc | 8.2.0 | MIT |
+| vscode-languageserver-protocol and -types | 3.17.5 | MIT |
+| vscode-languageserver-textdocument | 1.0.12 | MIT |
+| vscode-uri | 3.1.0 | MIT |
+| js-yaml | 4.3.0 | MIT |
 
 - [Excalidraw MIT license](https://github.com/excalidraw/excalidraw/blob/v0.18.1/LICENSE)
 - [Roboto Apache-2.0 license](https://github.com/googlefonts/roboto/blob/main/LICENSE)

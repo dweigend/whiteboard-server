@@ -28,7 +28,7 @@ bun install
 bun run verify
 ```
 
-For the Chromium sync regressions, use the Playwright browser installed by
+For the Chromium sync and app checks, use the Playwright browser installed by
 `bunx playwright install chromium` or set `CHROMIUM_EXECUTABLE` to an existing
 Chromium executable.
 

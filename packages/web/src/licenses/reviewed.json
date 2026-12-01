@@ -1,4 +1,7 @@
 {
+  "@chevrotain/gast 11.1.2": "Chevrotain.txt",
+  "@chevrotain/regexp-to-ast 11.1.2": "Chevrotain.txt",
+  "@chevrotain/utils 11.1.2": "Chevrotain.txt",
   "@radix-ui/primitive 1.0.0": "Radix.txt",
   "@radix-ui/primitive 1.1.1": "Radix.txt",
   "@radix-ui/react-arrow 1.1.2": "Radix.txt",
@@ -32,5 +35,17 @@
   "@radix-ui/react-use-layout-effect 1.0.0": "Radix.txt",
   "@radix-ui/react-use-layout-effect 1.1.0": "Radix.txt",
   "@radix-ui/react-use-size 1.1.0": "Radix.txt",
-  "react-remove-scroll-bar 2.3.8": "ReactRemoveScrollBar.txt"
+  "chevrotain 11.1.2": "Chevrotain.txt",
+  "chevrotain-allstar 0.3.1": "ChevrotainAllstar.txt",
+  "fastdom 1.0.12": "FastDom.txt",
+  "js-yaml 4.3.0": "JsYaml.txt",
+  "langium 4.2.1": "Langium.txt",
+  "lodash-es 4.17.23": "Lodash.txt",
+  "lodash-es 4.18.1": "Lodash.txt",
+  "react-remove-scroll-bar 2.3.8": "ReactRemoveScrollBar.txt",
+  "vscode-jsonrpc 8.2.0": "Microsoft.txt",
+  "vscode-languageserver-protocol 3.17.5": "MicrosoftProtocol.txt",
+  "vscode-languageserver-textdocument 1.0.12": "Microsoft.txt",
+  "vscode-languageserver-types 3.17.5": "Microsoft.txt",
+  "vscode-uri 3.1.0": "VSCodeUri.txt"
 }

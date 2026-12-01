@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -52,7 +52,60 @@ const migrations = [
     SELECT revision FROM boards WHERE boards.id = board_tombstones.board_id
   );
   `,
+  `
+  ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT '';
+  ALTER TABLE projects ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE projects ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+  CREATE UNIQUE INDEX project_root_slug ON projects(slug) WHERE parent_id IS NULL;
+  CREATE UNIQUE INDEX project_child_slug ON projects(parent_id, slug) WHERE parent_id IS NOT NULL;
+  CREATE INDEX boards_project ON boards(project_id);
+  ALTER TABLE boards ADD COLUMN description TEXT NOT NULL DEFAULT '';
+  ALTER TABLE boards ADD COLUMN feedback_target_id TEXT;
+  ALTER TABLE boards ADD COLUMN archived_at INTEGER;
+  ALTER TABLE boards ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE boards ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+  UPDATE projects SET created_at = unixepoch() * 1000, updated_at = unixepoch() * 1000;
+  UPDATE boards SET created_at = unixepoch() * 1000, updated_at = unixepoch() * 1000;
+
+  CREATE TABLE board_comments (
+    id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL, anchor_type TEXT NOT NULL CHECK (anchor_type IN ('board', 'element', 'point')),
+    anchor_element_id TEXT, anchor_x REAL, anchor_y REAL,
+    orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0, 1)),
+    author TEXT NOT NULL, body TEXT NOT NULL,
+    resolved INTEGER NOT NULL DEFAULT 0 CHECK (resolved IN (0, 1)),
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX board_comment_threads ON board_comments(board_id, thread_id);
+  CREATE INDEX board_comment_anchors ON board_comments(board_id, anchor_element_id) WHERE orphaned = 0;
+
+  CREATE TABLE feedback_deliveries (
+    id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE, target_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed')),
+    attempts INTEGER NOT NULL, http_status INTEGER, last_error TEXT,
+    envelope_json TEXT NOT NULL, screenshot_sha256 TEXT REFERENCES assets(sha256),
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX board_feedback_history ON feedback_deliveries(board_id, created_at DESC);
+  CREATE INDEX feedback_screenshots ON feedback_deliveries(screenshot_sha256);
+  `,
 ];
+
+export function lockDataDirectory(directory: string) {
+  mkdirSync(directory, { recursive: true });
+  const lock = new Database(join(directory, ".server-lock.sqlite"));
+  try {
+    // SQLite holds the OS lock until close, including automatic release on process exit.
+    lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (error instanceof SQLiteError && error.code === "SQLITE_BUSY") {
+      throw new Error(`DATA_DIR is already in use: ${directory}`, { cause: error });
+    }
+    throw error;
+  }
+}
 
 export function openDatabase(directory: string) {
   mkdirSync(join(directory, assetDirectory), { recursive: true });

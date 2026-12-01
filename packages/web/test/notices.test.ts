@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundledNotice, readNotice } from "../src/licenses/bundled";
+import {
+  bundledNotice,
+  embeddedPackages,
+  readNotice,
+  reviewedNotice,
+} from "../src/licenses/bundled";
 
 test("bundled notices require a nonempty local or version-matched upstream text", () => {
   const directory = mkdtempSync(join(tmpdir(), "whiteboard-license-"));
@@ -19,6 +24,25 @@ test("bundled notices require a nonempty local or version-matched upstream text"
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("packages embedded in prebuilt bundles need a reviewed notice", () => {
+  const embedded = embeddedPackages(
+    [
+      "// ../../node_modules/.pnpm/langium@4.2.1/node_modules/langium/lib/index.js",
+      "// ../../node_modules/.pnpm/@chevrotain+gast@11.1.2/node_modules/@chevrotain/gast/lib/api.js",
+      "// ../../node_modules/.pnpm/chevrotain-allstar@0.3.1_chevrotain@11.1.2/node_modules/chevrotain-allstar/lib/atn.js",
+      'const path = "node_modules/.pnpm/ignored@1.0.0/node_modules/ignored/index.js";',
+    ].join("\n"),
+  );
+  expect([...embedded]).toEqual([
+    "langium 4.2.1",
+    "@chevrotain/gast 11.1.2",
+    "chevrotain-allstar 0.3.1",
+  ]);
+  for (const label of embedded) expect(reviewedNotice(label)).not.toBe("");
+  expect(reviewedNotice("langium 4.2.1")).toContain("TypeFox");
+  expect(() => reviewedNotice("langium 4.2.2")).toThrow("Missing notice");
 });
 
 test("root and web build share complete font-subsetting WASM notices", () => {

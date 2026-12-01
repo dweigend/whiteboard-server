@@ -1,8 +1,14 @@
 import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
-import { bundledNotice, readNotice } from "./src/licenses/bundled";
+import {
+  bundledNotice,
+  embeddedPackages,
+  readNotice,
+  reviewedNotice,
+} from "./src/licenses/bundled";
 
 const fontPath = "fonts/Board/Roboto-v30.woff2";
+const noMermaid = "\0whiteboard-no-mermaid";
 const fontFile = new URL(
   "./files/roboto-latin-400-normal.woff2",
   import.meta.resolve("@fontsource/roboto/package.json"),
@@ -14,14 +20,20 @@ export default defineConfig({
     {
       name: "whiteboard-excalidraw-assets",
       enforce: "pre",
-      resolveId(id) {
-        // Excalidraw imports its optional Mermaid integration even with AI disabled.
-        if (id === "@excalidraw/mermaid-to-excalidraw") return "\0whiteboard-no-mermaid";
+      resolveId(id, importer) {
+        // Excalidraw's own Mermaid menu and paste insert images without uploading them.
+        // Only the board's import dialog gets the real package.
+        if (
+          id === "@excalidraw/mermaid-to-excalidraw" &&
+          importer?.includes("/@excalidraw/excalidraw/")
+        ) {
+          return noMermaid;
+        }
         if (id === `/${fontPath}`) return fontFile.pathname;
       },
       load(id) {
-        if (id === "\0whiteboard-no-mermaid") {
-          return "export function parseMermaidToExcalidraw() { throw new Error('Mermaid import is unavailable'); }";
+        if (id === noMermaid) {
+          return "export function parseMermaidToExcalidraw() { throw new Error('Use the Mermaid button above the board instead.'); }";
         }
       },
       transform(code, id) {
@@ -53,6 +65,9 @@ export default defineConfig({
               module.replace(/^\0/, ""),
             );
             if (!path || path[2] === "@excalidraw/excalidraw") continue;
+            for (const label of embeddedPackages(this.getModuleInfo(module)?.code ?? "")) {
+              if (!licences.has(label)) licences.set(label, reviewedNotice(label));
+            }
             const root = path[1] + (path[2] ?? "");
             const pkg = JSON.parse(readFileSync(`${root}/package.json`, "utf8")) as {
               name: string;
