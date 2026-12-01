@@ -1,6 +1,7 @@
 import {
   type CommentAnchor,
   type FeedbackDelivery,
+  assetMetadata,
   boardComment,
   boardMetadata,
   feedbackDelivery,
@@ -60,7 +61,7 @@ export const listComments = async (board: string) =>
   read(boardComment.array(), await request(comments(board)));
 export const createComment = async (
   board: string,
-  input: { body: string } & ({ anchor: NewAnchor } | { threadId: string }),
+  input: { author?: string; body: string } & ({ anchor: NewAnchor } | { threadId: string }),
 ) => read(boardComment, await request(comments(board), post(input)));
 export const resolveThread = async (board: string, id: string, resolved: boolean) =>
   read(boardComment, await request(`${comments(board)}/${id}`, send("PATCH", { resolved })));
@@ -88,11 +89,22 @@ async function receipt(url: string, init: RequestInit): Promise<FeedbackDelivery
   );
 }
 
-export function sendFeedback(
-  board: string,
-  payload: { targetId: string; note: string; selectedIds: string[]; expectedRevision: number },
-  screenshot?: Blob,
-) {
+type FeedbackInput = {
+  targetId: string;
+  note: string;
+  selectedIds: string[];
+  expectedRevision: number;
+  screenshotScope: "board" | "selection" | "none";
+  /** Repeating a key returns the receipt of the first request and sends nothing. */
+  idempotencyKey?: string;
+  /** A PNG that was uploaded before. Leave it out when sending a screenshot. */
+  pngSha256?: string;
+  /** Only for the "selection" scope: the server adds them to the bounds of the selection. */
+  pixelWidth?: number;
+  pixelHeight?: number;
+  padding?: number;
+};
+export function sendFeedback(board: string, payload: FeedbackInput, screenshot?: Blob) {
   if (!screenshot) return receipt(feedback(board), post(payload));
   const body = new FormData();
   body.set("payload", JSON.stringify(payload));
@@ -101,6 +113,9 @@ export function sendFeedback(
 }
 export const retryFeedback = (board: string, delivery: string) =>
   receipt(`${feedback(board)}/${delivery}/retry`, post({}));
+
+export const uploadScreenshot = async (body: Blob) =>
+  read(assetMetadata, await request("/api/assets", { method: "POST", body }));
 
 export async function uploadAsset(body: Blob) {
   const response = await request("/api/assets", { method: "POST", body });

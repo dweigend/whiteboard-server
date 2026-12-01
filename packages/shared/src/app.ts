@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { counter, id, sha256 } from "./primitives";
+import { bounds, counter, elementType, id, sha256 } from "./primitives";
 
 const name = z.string().trim().min(1).max(128);
 const description = z.string().max(4096);
@@ -59,13 +59,55 @@ export const patchBoard = createBoard
   .extend({ archived: z.boolean().optional() })
   .partial()
   .refine(changed, "Provide a change");
-export const listBoardsQuery = z
+export const boardFilters = z
   .object({
     projectId: id.optional(),
-    includeArchived: booleanQuery.optional(),
+    includeArchived: z.boolean().optional(),
     q: z.string().trim().max(128).optional(),
   })
   .strict();
+export const listBoardsQuery = boardFilters.extend({
+  includeArchived: booleanQuery.optional(),
+});
+const numericQuery = z
+  .string()
+  .regex(/^[0-9]+$/)
+  .transform(Number)
+  .pipe(counter);
+const elementPageLimit = counter.min(1).max(500);
+export const elementFilters = z
+  .object({
+    type: elementType.optional(),
+    frameId: id.optional(),
+    origin: id.optional(),
+    ids: z.array(id).min(1).optional(),
+    limit: elementPageLimit.default(100),
+    cursor: counter.default(0),
+  })
+  .strict();
+export const listBoardElementsQuery = elementFilters.extend({
+  ids: z
+    .string()
+    .transform((value) => value.split(","))
+    .pipe(elementFilters.shape.ids)
+    .optional(),
+  limit: numericQuery.pipe(elementPageLimit).default("100"),
+  cursor: numericQuery.default("0"),
+});
+export const boardSummary = z.object({
+  boardId: id,
+  name: z.string(),
+  revision: counter,
+  elementCount: counter,
+  countsByType: z.record(elementType, counter),
+  frames: z.array(z.object({ id, name: z.string().nullable(), bounds, childCount: counter })),
+  textItems: z.array(z.object({ id, text: z.string(), containerId: id.nullable() })),
+  arrowCount: counter,
+  commentCounts: z.object({ open: counter, resolved: counter }),
+  bounds: bounds.nullable(),
+});
+export type BoardSummary = z.infer<typeof boardSummary>;
+
 export type Project = z.infer<typeof project>;
 export type BoardMetadata = z.infer<typeof boardMetadata>;
 
@@ -104,9 +146,16 @@ export const boardComment = z.object({
 const newComment = z
   .object({ author: commentAuthor.default("Operator"), body: commentBody })
   .strict();
-const nestedComment = newComment
-  .extend({ threadId: id.optional(), anchor: inputAnchor.optional() })
-  .refine((value) => !(value.threadId && value.anchor), "Replies inherit the thread anchor");
+export const nestedCommentInput = newComment.extend({
+  threadId: id.optional(),
+  anchor: inputAnchor.optional(),
+});
+export const hasValidCommentAnchor = (value: z.output<typeof nestedCommentInput>) =>
+  !(value.threadId && value.anchor);
+const nestedComment = nestedCommentInput.refine(
+  hasValidCommentAnchor,
+  "Replies inherit the thread anchor",
+);
 const flatComment = z
   .discriminatedUnion("anchorType", [
     newComment.extend({ anchorType: z.literal("board") }),
@@ -131,13 +180,13 @@ const flatComment = z
   });
 export const createComment = z.union([nestedComment, flatComment]);
 // Resolution applies to every comment in the thread. Body edits affect only the addressed comment.
-export const patchComment = z
+export const patchCommentInput = z
   .object({
     body: commentBody.optional(),
     resolved: z.boolean().optional(),
   })
-  .strict()
-  .refine(changed, "Provide a change");
+  .strict();
+export const patchComment = patchCommentInput.refine(changed, "Provide a change");
 export const listCommentsQuery = z.object({ resolved: booleanQuery.optional() }).strict();
 
 const commentEventPayload = { boardId: id, comment: boardComment };
@@ -208,6 +257,14 @@ export const feedbackTargetsJson = z
       ),
   );
 
+const screenshotGeometry = {
+  pixelWidth: z.number().int().positive().safe().optional(),
+  pixelHeight: z.number().int().positive().safe().optional(),
+  padding: coordinate.nonnegative().optional(),
+};
+export const selectionBounds = bounds.extend(screenshotGeometry);
+const screenshotScope = z.enum(["board", "selection", "none"]);
+
 export const sendFeedback = z
   .object({
     targetId: id.optional(),
@@ -219,11 +276,40 @@ export const sendFeedback = z
       .default([])
       .transform((ids) => [...new Set(ids)]),
     pngSha256: sha256.optional(),
+    screenshotScope: screenshotScope.optional(),
+    idempotencyKey: id.optional(),
+    ...screenshotGeometry,
   })
-  .strict();
+  .strict()
+  .superRefine(({ screenshotScope: scope, pngSha256, selectedIds, ...input }, ctx) => {
+    if (scope === "none" && pngSha256 !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["pngSha256"],
+        message: "Screenshot scope none cannot include a PNG",
+      });
+    }
+    if (scope === "selection" && selectedIds.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["selectedIds"],
+        message: "Selection screenshots require at least one selected ID",
+      });
+    }
+    for (const field of ["pixelWidth", "pixelHeight", "padding"] as const) {
+      if (scope !== "selection" && input[field] !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: [field],
+          message: "Screenshot geometry requires selection scope",
+        });
+      }
+    }
+  });
 export const retryFeedback = z.object({}).strict();
 export const feedbackItem = z.object({
   id,
+  origin: id.optional(),
   type: z.string(),
   text: z.string().nullable(),
   x: coordinate,
@@ -254,11 +340,13 @@ export const feedbackEnvelope = z.object({
   boardRevision: counter,
   note: z.string(),
   selectedIds: z.array(id),
+  selectionBounds: selectionBounds.nullable().optional(),
   items: z.array(feedbackItem),
   arrows: z.array(feedbackArrow),
   comments: z.array(feedbackThread),
   pngSha256: sha256.nullable(),
   screenshotUrl: httpUrl.nullable(),
+  screenshotScope: screenshotScope.optional(),
 });
 export const feedbackDelivery = z.object({
   deliveryId: id,
@@ -276,3 +364,20 @@ export type FeedbackTarget = z.infer<typeof feedbackTarget>;
 export type FeedbackTargetConfig = z.infer<typeof feedbackTargetConfig>;
 export type FeedbackEnvelope = z.infer<typeof feedbackEnvelope>;
 export type FeedbackDelivery = z.infer<typeof feedbackDelivery>;
+
+export const feedbackDeliverySelection = feedbackEnvelope.pick({
+  selectedIds: true,
+  selectionBounds: true,
+  boardRevision: true,
+});
+export const feedbackDeliveryHistoryEntry = feedbackDelivery.merge(feedbackDeliverySelection);
+
+export const assetMetadata = z.object({
+  sha256,
+  mime: z.string(),
+  size: counter,
+  width: counter,
+  height: counter,
+});
+export type AssetMetadata = z.infer<typeof assetMetadata>;
+export const snapshotMetadata = z.object({ id, revision: counter });

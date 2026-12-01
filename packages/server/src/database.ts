@@ -5,6 +5,8 @@ import { join } from "node:path";
 export const databaseName = "whiteboard.sqlite";
 export const assetDirectory = "assets";
 
+export const browserReceiptLimit = 200;
+
 const migrations = [
   `
   CREATE TABLE projects (
@@ -88,6 +90,19 @@ const migrations = [
   );
   CREATE INDEX board_feedback_history ON feedback_deliveries(board_id, created_at DESC);
   CREATE INDEX feedback_screenshots ON feedback_deliveries(screenshot_sha256);
+  `,
+  `
+  DELETE FROM board_commands WHERE rowid IN (
+    SELECT receipt_rowid FROM (
+      SELECT rowid AS receipt_rowid, row_number() OVER (PARTITION BY board_id ORDER BY rowid DESC) AS position
+      FROM board_commands WHERE channel = 'browser'
+    ) WHERE position > ${browserReceiptLimit}
+  );
+  `,
+  `
+  ALTER TABLE feedback_deliveries ADD COLUMN idempotency_key TEXT;
+  CREATE UNIQUE INDEX feedback_idempotency ON feedback_deliveries(board_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
   `,
 ];
 

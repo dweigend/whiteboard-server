@@ -2,6 +2,7 @@ import type { BoardComment, CommentEvent } from "@whiteboard/shared";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { type NewAnchor, createComment, deleteComment, resolveThread } from "./api";
 import type { Editor, View } from "./canvas";
+import { REPLY_AUTHOR, isChat } from "./chat";
 import type { Thread } from "./comments";
 import { Icon } from "./icons";
 import type { Point } from "./pins";
@@ -251,7 +252,10 @@ function ThreadItem({
   const [deleting, setDeleting] = useState<string>();
   const { pending, error, run } = useAction();
   const { anchor, orphaned, resolved, number } = thread;
-  const label = anchorLabel(editor?.api.getSceneElements() ?? [], anchor, orphaned);
+  const chat = isChat(thread);
+  const label = chat
+    ? "Agent chat"
+    : anchorLabel(editor?.api.getSceneElements() ?? [], anchor, orphaned);
 
   useEffect(() => {
     if (active && visible) item.current?.scrollIntoView({ block: "nearest" });
@@ -261,6 +265,8 @@ function ThreadItem({
     event.preventDefault();
     await run(async () => {
       const comment = await createComment(boardId, {
+        // This reply isn't a prompt, but the chat must not show it as an agent's message.
+        ...(chat && { author: REPLY_AUTHOR }),
         body: reply.trim(),
         threadId: thread.threadId,
       });

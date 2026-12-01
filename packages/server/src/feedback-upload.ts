@@ -178,7 +178,7 @@ export async function readFeedback(
     }
     await multipart.finish();
     if (!payload || (png && payload.pngSha256)) malformed();
-    return { ...payload, pngSha256: png ?? payload.pngSha256 };
+    return png ? sendFeedback.parse({ ...payload, pngSha256: png }) : payload;
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

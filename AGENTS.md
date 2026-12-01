@@ -4,10 +4,10 @@ Repository rules for contributors and coding agents working on `whiteboard-serve
 
 ## 1. Architecture Boundaries (Strict One-Way DAG)
 
-- Dependency direction: `packages/web`, `packages/server`, `packages/mcp`, `packages/importer-tldraw` → `packages/shared`. Never the reverse.
+- Dependency direction: `packages/web`, `packages/server`, `packages/cli`, `packages/importer-tldraw` → `packages/shared`. Never the reverse.
 - `packages/shared` must remain **100% DOM-free** (pure TypeScript + Zod, zero browser or `@excalidraw/excalidraw` runtime imports).
-- `packages/server` is the sole owner of SQLite (`bun:sqlite`), the asset store, board revisions, and outbound side effects. It must never import `packages/web`, `packages/mcp`, or browser DOM packages.
-- `packages/mcp` and `packages/importer-tldraw` are stateless HTTP clients of `packages/server`. They must never open SQLite directly.
+- `packages/server` is the sole owner of SQLite (`bun:sqlite`), the asset store, board revisions, and outbound side effects. It must never import `packages/web`, `packages/cli`, or browser DOM packages.
+- `packages/cli` and `packages/importer-tldraw` are stateless HTTP clients of `packages/server`. They must never open SQLite directly.
 - `packages/web` is the only package allowed to import `@excalidraw/excalidraw` at runtime.
 
 ## 2. Coding Standards & Validation

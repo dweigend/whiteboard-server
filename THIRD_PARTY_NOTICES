@@ -10,6 +10,7 @@ Whiteboard Server is licensed under the MIT License.
 | React and React DOM | 19.1.1 | MIT |
 | Hono | 4.12.29 | MIT |
 | Zod | 3.25.76 | MIT |
+| zod-openapi | 4.2.4 | MIT |
 | fractional-indexing | 3.2.0 | CC0-1.0 |
 | Roboto Latin Regular and Medium (Google, via @fontsource/roboto) | v30 (4.5.8) | Apache-2.0 |
 

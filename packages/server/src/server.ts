@@ -11,6 +11,7 @@ import {
   createProject,
   deleteProjectQuery,
   id,
+  listBoardElementsQuery,
   listBoardsQuery,
   listCommentsQuery,
   patchBoard,
@@ -33,6 +34,7 @@ import { HttpError } from "./errors";
 import { Feedback } from "./feedback";
 import { readFeedback } from "./feedback-upload";
 import { contentLength, withJson } from "./http-body";
+import { createMcpHandler } from "./mcp";
 import { Projects } from "./projects";
 import { CommandQueue } from "./queue";
 
@@ -182,6 +184,80 @@ function serve(
     });
   }
 
+  function addBoard(input: ReturnType<typeof createBoard.parse>) {
+    if (input.feedbackTargetId) feedback.target(input.feedbackTargetId);
+    return boards.create(input);
+  }
+
+  function listComments(board: string, resolved?: boolean) {
+    boards.getBoard(board);
+    return comments.list(board, resolved);
+  }
+
+  function addComment(board: string, input: ReturnType<typeof createComment.parse>) {
+    return queue.run(board, () => {
+      boards.getBoard(board);
+      const comment = comments.create(board, input);
+      broadcastComment({ type: "comment:created", boardId: board, comment });
+      return comment;
+    });
+  }
+
+  function updateComment(
+    board: string,
+    commentId: string,
+    input: ReturnType<typeof patchComment.parse>,
+  ) {
+    return queue.run(board, () => {
+      const { comment, updated } = comments.patch(board, commentId, input);
+      for (const entry of updated) {
+        broadcastComment({ type: "comment:updated", boardId: board, comment: entry });
+      }
+      return comment;
+    });
+  }
+
+  function deleteComment(board: string, commentId: string) {
+    return queue.run(board, () => {
+      const comment = comments.remove(board, commentId);
+      broadcastComment({ type: "comment:deleted", boardId: board, comment });
+    });
+  }
+
+  const mcp = createMcpHandler(
+    {
+      list_projects: () => ({ projects: projects.list() }),
+      create_project: (input) => projects.create(input),
+      list_boards: (filters) => ({ boards: boards.list(filters) }),
+      create_board: addBoard,
+      get_board_summary: ({ boardId }) => boards.summary(boardId),
+      get_board_elements: ({ boardId, ...filters }) => boards.elements(boardId, filters),
+      apply_board_operations: ({ boardId, ...batch }) =>
+        apply(boardId, () => boards.agent(boardId, batch)),
+      list_comments: ({ boardId, resolved }) => ({ comments: listComments(boardId, resolved) }),
+      add_comment: ({ boardId, ...input }) => addComment(boardId, input),
+      update_comment: ({ boardId, commentId, ...input }) =>
+        updateComment(boardId, commentId, input),
+      delete_comment: async ({ boardId, commentId }) => {
+        await deleteComment(boardId, commentId);
+        return { deleted: true };
+      },
+      list_feedback_deliveries: ({ boardId }) => ({
+        deliveries: feedback.listWithSelection(boardId),
+      }),
+      get_asset_info: async ({ sha256 }) => {
+        try {
+          const { asset, file } = assets.get(sha256);
+          if (await file.exists()) return { ...asset, available: true };
+        } catch (error) {
+          if (!(error instanceof HttpError && error.status === 404)) throw error;
+        }
+        return { sha256, available: false };
+      },
+    },
+    reserve,
+  );
+
   app.onError((error, c) => {
     const { status, ...payload } = asError(error);
     return c.json(payload, status);
@@ -190,7 +266,8 @@ function serve(
   app.use("*", async (c, next) => {
     c.header("X-Content-Type-Options", "nosniff");
     auth.checkHost(c.req.raw);
-    if (c.req.path.startsWith("/api/")) c.header("Cache-Control", "no-store");
+    if (c.req.path.startsWith("/api/") || c.req.path === "/mcp")
+      c.header("Cache-Control", "no-store");
     await next();
   });
 
@@ -216,6 +293,17 @@ function serve(
     await next();
   });
 
+  app.all("/mcp", (c) => {
+    const req = c.req.raw;
+    const peer = c.env.peer;
+    auth.checkMutationOrigin(req, peer);
+    const { identity } = auth.authenticate(req, peer);
+    if (identity === "browser" && req.method === "POST" && !req.headers.has("origin")) {
+      auth.checkOrigin(req, peer);
+    }
+    return mcp(req);
+  });
+
   app.get("/api/projects", (c) => c.json(projects.list()));
   app.post("/api/projects", (c) =>
     withJson(
@@ -239,15 +327,7 @@ function serve(
 
   app.get("/api/boards", (c) => c.json(boards.list(parse(listBoardsQuery, c.req.query()))));
   app.post("/api/boards", (c) =>
-    withJson(
-      c.req.raw,
-      (body) => {
-        const input = parse(createBoard, body);
-        if (input.feedbackTargetId) feedback.target(input.feedbackTargetId);
-        return c.json(boards.create(input), 201);
-      },
-      reserve,
-    ),
+    withJson(c.req.raw, (body) => c.json(addBoard(parse(createBoard, body)), 201), reserve),
   );
   app.patch("/api/boards/:id", (c) =>
     withJson(
@@ -270,54 +350,35 @@ function serve(
     return c.body(null, 204);
   });
 
-  app.get("/api/boards/:id/comments", (c) => {
-    const board = parse(id, c.req.param("id"));
-    boards.getBoard(board);
-    return c.json(comments.list(board, parse(listCommentsQuery, c.req.query()).resolved));
-  });
+  app.get("/api/boards/:id/comments", (c) =>
+    c.json(
+      listComments(parse(id, c.req.param("id")), parse(listCommentsQuery, c.req.query()).resolved),
+    ),
+  );
   app.post("/api/boards/:id/comments", (c) =>
     withJson(
       c.req.raw,
-      async (body) => {
-        const board = parse(id, c.req.param("id"));
-        const input = parse(createComment, body);
-        const comment = await queue.run(board, () => {
-          boards.getBoard(board);
-          const comment = comments.create(board, input);
-          broadcastComment({ type: "comment:created", boardId: board, comment });
-          return comment;
-        });
-        return c.json(comment, 201);
-      },
+      async (body) =>
+        c.json(await addComment(parse(id, c.req.param("id")), parse(createComment, body)), 201),
       reserve,
     ),
   );
   app.patch("/api/boards/:id/comments/:commentId", (c) =>
     withJson(
       c.req.raw,
-      async (body) => {
-        const board = parse(id, c.req.param("id"));
-        const commentId = parse(id, c.req.param("commentId"));
-        const input = parse(patchComment, body);
-        const result = await queue.run(board, () => {
-          const { comment, updated } = comments.patch(board, commentId, input);
-          for (const entry of updated) {
-            broadcastComment({ type: "comment:updated", boardId: board, comment: entry });
-          }
-          return comment;
-        });
-        return c.json(result);
-      },
+      async (body) =>
+        c.json(
+          await updateComment(
+            parse(id, c.req.param("id")),
+            parse(id, c.req.param("commentId")),
+            parse(patchComment, body),
+          ),
+        ),
       reserve,
     ),
   );
   app.delete("/api/boards/:id/comments/:commentId", async (c) => {
-    const board = parse(id, c.req.param("id"));
-    const commentId = parse(id, c.req.param("commentId"));
-    await queue.run(board, () => {
-      const comment = comments.remove(board, commentId);
-      broadcastComment({ type: "comment:deleted", boardId: board, comment });
-    });
+    await deleteComment(parse(id, c.req.param("id")), parse(id, c.req.param("commentId")));
     return c.body(null, 204);
   });
 
@@ -327,9 +388,12 @@ function serve(
     const board = parse(id, c.req.param("id"));
     boards.getBoard(board);
     const input = await readFeedback(c.req.raw, assets, reserve);
-    const stored = await queue.run(board, () => feedback.create(board, input));
-    const receipt = await dispatch(c.req.raw, stored);
-    return c.json(receipt, receipt.status === "delivered" ? 200 : 502);
+    const created = await queue.run(board, () => feedback.create(board, input));
+    const receipt = created.receipt ?? (await dispatch(c.req.raw, created.stored));
+    return c.json(
+      receipt,
+      receipt.status === "pending" ? 202 : receipt.status === "delivered" ? 200 : 502,
+    );
   });
   app.post("/api/boards/:id/feedback/:deliveryId/retry", async (c) => {
     const board = parse(id, c.req.param("id"));
@@ -342,6 +406,12 @@ function serve(
     return c.json(receipt, receipt.status === "delivered" ? 200 : 502);
   });
 
+  app.get("/api/boards/:id/summary", (c) => c.json(boards.summary(parse(id, c.req.param("id")))));
+  app.get("/api/boards/:id/elements", (c) =>
+    c.json(
+      boards.elements(parse(id, c.req.param("id")), parse(listBoardElementsQuery, c.req.query())),
+    ),
+  );
   app.get("/api/boards/:id", (c) =>
     c.body(boards.readJson(parse(id, c.req.param("id"))), 200, {
       "Content-Type": "application/json",

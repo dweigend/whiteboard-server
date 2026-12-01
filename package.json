@@ -5,6 +5,7 @@
   "license": "MIT",
   "workspaces": ["packages/*"],
   "scripts": {
+    "whiteboard": "bun packages/cli/src/bin.ts",
     "lint": "biome check .",
     "format": "biome format --write .",
     "typecheck": "tsc --noEmit",

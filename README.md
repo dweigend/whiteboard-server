@@ -16,8 +16,8 @@ David's personal self-hosted whiteboard server for **Excalidraw** and **AI agent
 | `packages/shared` | 100% DOM-free Zod schemas, sync protocol, Excalidraw element reconciler, compact semantic agent DSL, typed HTTP client | Yes |
 | `packages/server` | Bun + Hono + `bun:sqlite` (WAL) server: REST API, WebSocket live sync, externalized asset store, Streamable HTTP MCP, comment threads, SSRF-safe feedback webhooks | Yes |
 | `packages/web` | React + Vite + `@excalidraw/excalidraw` frontend with real-time sync, project/board sidebar, comments, and "Send to Agent" feedback | Yes |
-| `packages/mcp` | Thin stateless stdio MCP bridge + CLI over the server HTTP API (never touches SQLite directly) | Yes |
-| `packages/importer-tldraw` | Standalone MIT offline parser converting `.tldr` files and legacy backups via the public server API | Yes |
+| `packages/cli` | Thin stateless CLI + `mcp --stdio` subcommand over the server HTTP API (never touches SQLite directly) | Yes |
+| `packages/importer-tldraw` | Standalone MIT offline parser converting official `.tldr`/`.tldraw` files via the public server API | Yes |
 
 ## Quick Start (Development)
 

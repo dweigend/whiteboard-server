@@ -5,13 +5,17 @@ import { join } from "node:path";
 import { type Page, chromium } from "playwright";
 import { startServer } from "../packages/server/src/server";
 import {
+  agentBatchResult,
   boardComment,
   boardMetadata,
   feedbackDelivery,
   feedbackEnvelope,
   project,
   scene,
+  sendFeedback,
 } from "../packages/shared/src";
+import { WhiteboardClient } from "../packages/shared/src/client";
+import { mcpResponse, type mcpTools } from "../packages/shared/src/mcp";
 
 const token = "browser-fixture";
 const shots = process.env.BROWSER_SCREENSHOTS;
@@ -62,6 +66,33 @@ const commentsOf = async (id: string) =>
   boardComment.array().parse(await get(`/api/boards/${id}/comments`));
 const deliveriesOf = async (id: string) =>
   feedbackDelivery.array().parse(await get(`/api/boards/${id}/feedback`));
+
+/** Connects like an external agent: over HTTP MCP, with nothing but the URL and the token. */
+async function connectAgent() {
+  const client = new WhiteboardClient({ url: origin, token });
+  const protocolVersion = "2025-11-25";
+  let id = 0;
+  async function rpc(method: string, params: Record<string, unknown>, version?: string) {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params });
+    const response = await client.postMcp(body, version);
+    assert.equal(response.status, 200, method);
+    const reply = mcpResponse.parse(await response.json());
+    assert.ok("result" in reply, JSON.stringify(reply));
+    return reply.result;
+  }
+  await rpc("initialize", {
+    protocolVersion,
+    capabilities: {},
+    clientInfo: { name: "drawing-agent", version: "1.0.0" },
+  });
+  const initialized = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" });
+  assert.equal((await client.postMcp(initialized, protocolVersion)).status, 202);
+  return async (name: keyof typeof mcpTools, args: Record<string, unknown>) => {
+    const result = await rpc("tools/call", { name, arguments: args }, protocolVersion);
+    assert.ok(!result.isError, JSON.stringify(result));
+    return result.structuredContent;
+  };
+}
 
 async function until<T>(check: () => T | Promise<T>, description: string, timeout = 10_000) {
   const cutoff = Date.now() + timeout;
@@ -211,6 +242,12 @@ const diagram = `flowchart LR
   style API fill:#d3f9d8,stroke:#2b8a3e,color:#1b1b1f
   style DB fill:#e7f5ff,stroke:#1971c2,color:#1b1b1f
   style Files fill:#e7f5ff,stroke:#1971c2,color:#1b1b1f`;
+
+const checkoutDiagram = `flowchart LR
+  Cart --> Payment --> Receipt
+  style Cart fill:#e7f5ff,stroke:#1971c2,color:#1b1b1f
+  style Payment fill:#e3e2fe,stroke:#6965db,color:#1b1b1f
+  style Receipt fill:#d3f9d8,stroke:#2b8a3e,color:#1b1b1f`;
 
 try {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
@@ -453,16 +490,18 @@ try {
       return labels.every((label) => text.has(label)) ? elements : undefined;
     }, "Mermaid elements reached the server");
     assert.equal(stored.filter(({ type }) => type === "arrow").length, 4);
-    const painted = (target: Page) =>
-      target.locator(".excalidraw canvas.static").evaluate((el) => {
+    // The default is the fill of the "Board API" shape.
+    const painted = (target: Page, color = 0xd3f9d8) =>
+      target.locator(".excalidraw canvas.static").evaluate((el, rgb) => {
         if (!(el instanceof HTMLCanvasElement)) return false;
-        const data = el.getContext("2d")?.getImageData(0, 0, el.width, el.height).data ?? [];
-        // The fill of the "Board API" shape: #d3f9d8
+        const data = el.getContext("2d")?.getImageData(0, 0, el.width, el.height).data;
+        if (!data) return false;
         for (let i = 0; i < data.length; i += 4) {
-          if (data[i] === 0xd3 && data[i + 1] === 0xf9 && data[i + 2] === 0xd8) return true;
+          const [red = 0, green = 0, blue = 0] = data.subarray(i, i + 3);
+          if (((red << 16) | (green << 8) | blue) === rgb) return true;
         }
         return false;
-      });
+      }, color);
     await until(() => painted(page), "diagram painted in the importing tab");
     await connected(page);
     await other
@@ -620,6 +659,23 @@ try {
     await panel.getByRole("radio", { name: /^Selection/ }).click();
     await panel.getByLabel("Note").fill("Add a retry queue between the API and SQLite.");
     const send = panel.getByRole("button", { name: "Send to agent", exact: true });
+    // Playwright can't read a request body that holds a file, so record it before it is sent.
+    const payloads: string[] = [];
+    await page.exposeFunction("recordPayload", (payload: string) => payloads.push(payload));
+    await page.evaluate(() => {
+      const { fetch } = window;
+      window.fetch = Object.assign((...args: Parameters<typeof fetch>) => {
+        const body = args[1]?.body;
+        if (body instanceof FormData) {
+          (window as unknown as { recordPayload(payload: string): void }).recordPayload(
+            String(body.get("payload")),
+          );
+        }
+        return fetch(...args);
+      }, fetch);
+    });
+    const feedbackPayload = (index: number) =>
+      sendFeedback.parse(JSON.parse(payloads[index] ?? ""));
     await send.click();
     await panel.getByText("Delivered to Coding agent.").waitFor();
     const [delivered] = received;
@@ -634,6 +690,16 @@ try {
     assert.equal(envelope.boardRevision, current.revision);
     assert.equal(envelope.comments.length, 2);
     assert.ok(envelope.selectedIds.includes(databaseId));
+    assert.equal(envelope.screenshotScope, "selection");
+    assert.equal(envelope.selectionBounds?.padding, 24);
+    const deliveredPng = Buffer.from(delivered.png);
+    assert.deepEqual(
+      [envelope.selectionBounds.pixelWidth, envelope.selectionBounds.pixelHeight],
+      [deliveredPng.readUInt32BE(16), deliveredPng.readUInt32BE(20)],
+    );
+    const selectionPayload = feedbackPayload(0);
+    assert.equal(selectionPayload.screenshotScope, "selection");
+    assert.equal(selectionPayload.padding, 24);
     assert.equal(
       await panel.locator(".included dd").last().textContent(),
       String(envelope.boardRevision),
@@ -645,6 +711,24 @@ try {
     await panel.getByLabel("Note").fill("Check the arrow labels, please.");
     await send.click();
     await panel.getByText("Delivery failed.").waitFor();
+    const boardPayload = feedbackPayload(1);
+    assert.equal(boardPayload.screenshotScope, "board");
+    assert.deepEqual(
+      [boardPayload.pixelWidth, boardPayload.pixelHeight, boardPayload.padding],
+      [undefined, undefined, undefined],
+    );
+    const boardShot = feedbackEnvelope.parse(JSON.parse(received[1]?.envelope ?? ""));
+    assert.equal(boardShot.screenshotScope, "board");
+    assert.ok(boardShot.pngSha256 && boardShot.selectionBounds, "a selection still has bounds");
+    assert.deepEqual(
+      [
+        boardShot.selectionBounds.pixelWidth,
+        boardShot.selectionBounds.pixelHeight,
+        boardShot.selectionBounds.padding,
+      ],
+      [undefined, undefined, undefined],
+      "the board screenshot doesn't describe the selection",
+    );
     const failed = panel.locator('.delivery[data-status="failed"]');
     await failed.getByText("Feedback target returned HTTP 503").waitFor();
     assert.equal((await deliveriesOf(architecture))[0]?.status, "failed");
@@ -672,6 +756,7 @@ try {
     await send.click();
     await panel.getByText("Delivered to Triage automation.").waitFor();
     assert.equal(received[3]?.type, "json");
+    assert.equal(feedbackEnvelope.parse(JSON.parse(received[3].envelope)).screenshotScope, "none");
 
     // The screenshot and the revision always belong together
     const feedbackPath = `/api/boards/${architecture}/feedback`;
@@ -734,6 +819,469 @@ try {
     );
     const html = await page.content();
     assert.ok(!html.includes(secret) && !html.includes(receiver.url.host));
+
+    // Agent chat only offers JSON targets, even if the board's default is a multipart one
+    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
+    const chat = page.getByRole("complementary", { name: "Agent chat" });
+    const chatTarget = chat.getByLabel("Target");
+    assert.equal(await chatTarget.inputValue(), "triage");
+    assert.deepEqual(await chatTarget.locator("option:enabled").allTextContents(), [
+      "Triage automation",
+    ]);
+    await page.getByRole("button", { name: "Close agent chat" }).click();
+    const multipartOnly = await context.newPage();
+    watch(multipartOnly);
+    await multipartOnly.route("**/api/feedback-targets", (route) =>
+      route.fulfill({
+        json: [{ id: "coding-agent", name: "Coding agent", format: "multipart" }],
+      }),
+    );
+    await multipartOnly.goto(`${origin}/boards/${architecture}`);
+    await connected(multipartOnly);
+    await multipartOnly.getByRole("button", { name: "Agent chat", exact: true }).click();
+    const noJson = multipartOnly.getByRole("complementary", { name: "Agent chat" });
+    await noJson.getByText("Agent chat needs a JSON target").waitFor();
+    assert.equal(await noJson.getByRole("button", { name: "Send", exact: true }).count(), 0);
+    assert.equal(await noJson.getByLabel("Message to the agent").count(), 0);
+    await screenshot(multipartOnly, "extra-chat-no-json-target");
+    await multipartOnly.close();
+
+    // Agent chat: the prompt goes out as a JSON webhook, and an agent answers over MCP
+    await page.getByRole("button", { name: "Show boards" }).click();
+    const checkout = await createBoard(
+      page,
+      "Checkout flow",
+      "Drawing engine",
+      "Triage automation",
+    );
+    await page.getByRole("button", { name: "Hide boards" }).click();
+    await importButton.click();
+    await code.fill(checkoutDiagram);
+    await insert.click();
+    await mermaid.waitFor({ state: "hidden" });
+    await until(
+      async () => (await snapshot(checkout)).elements.some(({ text }) => text === "Payment"),
+      "checkout diagram reached the server",
+    );
+    await connected(page);
+    await page.reload();
+    await connected(page);
+    await page.waitForTimeout(200);
+    const paymentId = await selectShape(page, checkout, "Payment");
+
+    const pageLoads: string[] = [];
+    page.on("framenavigated", (frame) => pageLoads.push(frame.url()));
+    const chatRequests: { path: string; type: string | undefined }[] = [];
+    page.on("request", (request) => {
+      if (request.method() !== "POST") return;
+      const { pathname } = new URL(request.url());
+      chatRequests.push({ path: pathname, type: request.headers()["content-type"] });
+    });
+    const checkoutPath = `/api/boards/${checkout}`;
+
+    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
+    await chat.getByText("Ask the agent to change this board.").waitFor();
+    assert.equal(await chat.getByLabel("Target").inputValue(), "triage");
+    await chat.getByText("1 selected element", { exact: true }).waitFor();
+    await chat.getByRole("radio", { name: /^Selection/ }).click();
+    const prompt = chat.getByLabel("Message to the agent");
+    const sendPrompt = chat.getByRole("button", { name: "Send", exact: true });
+    const messages = chat.getByRole("log", { name: "Messages" }).getByRole("listitem");
+    const firstPrompt = "Add a fraud check below Payment.";
+    const sentBefore = received.length;
+    const slowPrompt = await holdPost(page, `${checkoutPath}/feedback`);
+    await prompt.fill(firstPrompt);
+    await prompt.press("Control+Enter");
+    await slowPrompt.reached;
+    // The prompt is saved before the webhook is sent, and new text is a new draft.
+    await messages.getByText("Pending", { exact: true }).waitFor();
+    assert.equal(await prompt.inputValue(), "");
+    await prompt.fill("Label the arrows");
+    assert.equal(received.length, sentBefore);
+    slowPrompt.release();
+    await messages.getByText("Delivered", { exact: true }).waitFor();
+    await slowPrompt.stop();
+    assert.equal(await prompt.inputValue(), "Label the arrows", "new text survives the request");
+    await prompt.fill("");
+    assert.deepEqual(
+      chatRequests.map(({ path }) => path),
+      ["/api/assets", `${checkoutPath}/comments`, `${checkoutPath}/feedback`],
+    );
+    assert.equal(chatRequests.at(-1)?.type, "application/json");
+
+    const [chatRoot, ...noReplies] = await commentsOf(checkout);
+    assert.ok(chatRoot);
+    assert.equal(noReplies.length, 0);
+    assert.deepEqual(chatRoot.anchor, { type: "board" });
+    assert.equal(received.length, sentBefore + 1);
+    const webhook = received[sentBefore];
+    assert.equal(webhook?.type, "json");
+    const task = feedbackEnvelope.parse(JSON.parse(webhook.envelope));
+    assert.equal(task.boardRevision, (await snapshot(checkout)).revision);
+    assert.equal(task.note, `${firstPrompt}\n\nReply in comment thread ${chatRoot.threadId}.`);
+    assert.deepEqual(task.selectedIds, [paymentId]);
+    assert.deepEqual(
+      task.comments.map(({ threadId, comments }) => [threadId, comments.map(({ body }) => body)]),
+      [[chatRoot.threadId, [firstPrompt]]],
+    );
+    assert.equal(task.screenshotScope, "selection");
+    assert.ok(task.pngSha256 && task.selectionBounds);
+    const shot = await context.request.get(`${origin}/api/assets/${task.pngSha256}`);
+    assert.equal(shot.headers()["content-type"], "image/png");
+    const png = await shot.body();
+    assert.equal(new Bun.CryptoHasher("sha256").update(png).digest("hex"), task.pngSha256);
+    const { pixelWidth, pixelHeight, padding, ...area } = task.selectionBounds;
+    assert.deepEqual([pixelWidth, pixelHeight], [png.readUInt32BE(16), png.readUInt32BE(20)]);
+    assert.ok(pixelWidth && pixelHeight);
+    assert.equal(padding, 24);
+    // These values let an agent convert pixels into board coordinates.
+    const scale = pixelWidth / (area.width + 2 * padding);
+    assert.ok(
+      Math.abs(pixelHeight - scale * (area.height + 2 * padding)) <= 2,
+      "the screenshot shows the selection bounds plus padding",
+    );
+
+    const agentTool = await connectAgent();
+    const replyThread = /Reply in comment thread (\S+)\.$/.exec(task.note)?.[1];
+    const agentReply = boardComment.parse(
+      await agentTool("add_comment", {
+        boardId: task.boardId,
+        threadId: replyThread,
+        author: "Drawing agent",
+        body: "Adding the fraud check…",
+      }),
+    );
+    assert.equal(agentReply.threadId, chatRoot.threadId);
+    const reply = messages.nth(1);
+    await reply.getByText("Adding the fraud check…").waitFor();
+    await reply.getByText("Drawing agent", { exact: true }).waitFor();
+    assert.equal(await reply.getAttribute("data-from"), "agent");
+    assert.equal(await messages.first().getAttribute("data-from"), "operator");
+    const agentFill = 0xffd8a8;
+    assert.equal(await painted(page, agentFill), false);
+    const drawn = agentBatchResult.parse(
+      await agentTool("apply_board_operations", {
+        boardId: task.boardId,
+        idempotencyKey: `${task.deliveryId}-fraud-check`,
+        baseRevision: task.boardRevision,
+        operations: [
+          {
+            id: "fraud-check",
+            type: "box",
+            x: area.x + area.width / 2 - 100,
+            y: area.y + area.height + 90,
+            width: 200,
+            height: 80,
+            text: "Fraud check",
+          },
+          {
+            id: "fraud-check-arrow",
+            type: "arrow",
+            x: area.x + area.width / 2,
+            y: area.y + area.height,
+            points: [
+              [0, 0],
+              [0, 90],
+            ],
+            startId: paymentId,
+            endId: "fraud-check",
+          },
+        ],
+      }),
+    );
+    assert.ok(drawn.accepted.includes("fraud-check"));
+    await agentTool("apply_board_operations", {
+      boardId: task.boardId,
+      idempotencyKey: `${task.deliveryId}-color`,
+      baseRevision: drawn.revision,
+      operations: [
+        {
+          id: "fraud-check",
+          type: "update",
+          backgroundColor: "#ffd8a8",
+          strokeColor: "#d9480f",
+        },
+      ],
+    });
+    await until(() => painted(page, agentFill), "agent box painted live");
+    await agentTool("update_comment", {
+      boardId: task.boardId,
+      commentId: agentReply.id,
+      body: "Done. I added a Fraud check box below Payment and connected it with an arrow.",
+    });
+    await reply.getByText("Done. I added a Fraud check box").waitFor();
+    await reply.getByText("Adding the fraud check…").waitFor({ state: "hidden" });
+    assert.deepEqual(pageLoads, [], "the agent's work appeared without a reload");
+    await connected(page);
+    await screenshot(page, "01-desktop-ai-chat");
+
+    // A failed webhook stays visible and can be retried without a new prompt
+    receiverStatus = 503;
+    await chat.getByRole("radio", { name: /^None/ }).click();
+    await prompt.fill("Name the owner of each step.");
+    await sendPrompt.click();
+    const failedPrompt = messages.nth(2);
+    await failedPrompt.getByText("Failed", { exact: true }).waitFor();
+    await failedPrompt.getByText("Feedback target returned HTTP 503").waitFor();
+    assert.equal((await deliveriesOf(checkout))[0]?.status, "failed");
+    await screenshot(page, "extra-chat-failed");
+    receiverStatus = 200;
+    await failedPrompt.getByRole("button", { name: "Retry" }).click();
+    await failedPrompt.getByText("Delivered", { exact: true }).waitFor();
+    await failedPrompt.getByText("2 attempts").waitFor();
+    await failedPrompt.getByRole("button", { name: "Retry" }).waitFor({ state: "hidden" });
+    assert.equal(received.length, sentBefore + 3);
+    assert.equal(
+      received[sentBefore + 1]?.envelope,
+      received[sentBefore + 2]?.envelope,
+      "retry sends the same message",
+    );
+    const second = feedbackEnvelope.parse(JSON.parse(received[sentBefore + 2]?.envelope ?? ""));
+    assert.equal(second.pngSha256, null);
+    assert.deepEqual(
+      second.comments.map(({ threadId, comments }) => [threadId, comments.length]),
+      [[chatRoot.threadId, 3]],
+    );
+    assert.deepEqual(
+      (await deliveriesOf(checkout)).map(({ status, attempts }) => [status, attempts]),
+      [
+        ["delivered", 2],
+        ["delivered", 1],
+      ],
+    );
+    // An agent that doesn't name itself still doesn't look like the operator.
+    await agentTool("add_comment", {
+      boardId: checkout,
+      threadId: chatRoot.threadId,
+      body: "Who owns the fraud check?",
+    });
+    await messages.nth(3).getByText("Agent", { exact: true }).waitFor();
+    assert.equal(await messages.nth(3).getAttribute("data-from"), "agent");
+
+    // Nothing is sent while an edit can't be saved, and the draft stays
+    await paste(page, "data:image/png;base64,AAAA");
+    await rejectedEdit.waitFor();
+    await prompt.fill("Move Receipt to the right.");
+    await sendPrompt.click();
+    await chat.getByRole("alert").getByText("Some edits aren't saved yet.").waitFor();
+    assert.equal(await prompt.inputValue(), "Move Receipt to the right.");
+    assert.equal((await commentsOf(checkout)).length, 4);
+    await page.locator(".excalidraw").focus();
+    await page.keyboard.press("Control+z");
+    await connected(page);
+
+    // A saved prompt that was never delivered can be sent again without a duplicate
+    let reject = { status: 409, json: { error: "Board revision has changed" } };
+    await page.route(`**${checkoutPath}/feedback`, (route) =>
+      route.request().method() === "POST" ? route.fulfill(reject) : route.continue(),
+    );
+    await sendPrompt.click();
+    const unsentPrompt = messages.nth(4);
+    await unsentPrompt.getByText("Not sent", { exact: true }).waitFor();
+    await unsentPrompt.getByText("The board changed while").waitFor();
+    assert.equal(await prompt.inputValue(), "", "the prompt moved from the draft to the chat");
+    const sendAgain = unsentPrompt.getByRole("button", { name: "Send again" });
+    reject = { status: 502, json: { error: "Bad gateway" } };
+    await sendAgain.click();
+    await unsentPrompt.getByText("Not confirmed", { exact: true }).waitFor();
+    await unsentPrompt.getByText("The agent may already have this prompt.").waitFor();
+    await page.unroute(`**${checkoutPath}/feedback`);
+    assert.equal(received.length, sentBefore + 3);
+    await sendAgain.click();
+    await unsentPrompt.getByText("Delivered", { exact: true }).waitFor();
+    assert.equal(received.length, sentBefore + 4);
+    assert.equal((await commentsOf(checkout)).length, 5, "the prompt was saved once");
+
+    // A lost response and a reload never send the same prompt twice
+    assert.deepEqual(pageLoads, [], "the page was never reloaded before");
+    const promptKeys: (string | undefined)[] = [];
+    let lost = false;
+    await page.route(`**${checkoutPath}/feedback`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      promptKeys.push(sendFeedback.parse(route.request().postDataJSON()).idempotencyKey);
+      if (lost) return route.continue();
+      lost = true;
+      // The server handles the request, but its response never arrives.
+      assert.equal((await route.fetch()).status(), 200);
+      await route.fulfill({ status: 502, json: { error: "Bad gateway" } });
+    });
+    await chat.getByRole("radio", { name: /^Board/ }).click();
+    await prompt.fill("Add a refund step.");
+    await sendPrompt.click();
+    const lostPrompt = messages.nth(5);
+    await lostPrompt.getByText("Not confirmed", { exact: true }).waitFor();
+    assert.equal(received.length, sentBefore + 5, "the webhook was delivered");
+    const refund = feedbackEnvelope.parse(JSON.parse(received.at(-1)?.envelope ?? ""));
+    assert.equal(refund.screenshotScope, "board");
+    assert.ok(refund.pngSha256);
+    assert.equal(refund.selectionBounds?.pixelWidth, undefined);
+    const lostComment = (await commentsOf(checkout)).at(-1);
+    assert.equal(lostComment?.body, "Add a refund step.");
+    const savedDeliveries = await deliveriesOf(checkout);
+    assert.equal(savedDeliveries[0]?.deliveryId, refund.deliveryId);
+
+    await page.reload();
+    await connected(page);
+    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
+    await lostPrompt.getByText("Not confirmed", { exact: true }).waitFor();
+    await lostPrompt.getByText("The agent may already have this prompt.").waitFor();
+    await screenshot(page, "extra-chat-not-confirmed");
+    await lostPrompt.getByRole("button", { name: "Send again" }).click();
+    await lostPrompt.getByText("Delivered", { exact: true }).waitFor();
+    await page.unroute(`**${checkoutPath}/feedback`);
+    assert.deepEqual(promptKeys, [`chat-${lostComment.id}`, `chat-${lostComment.id}`]);
+    assert.equal(received.length, sentBefore + 5, "the webhook was not sent again");
+    assert.deepEqual(await deliveriesOf(checkout), savedDeliveries);
+    const storedLink = await page.evaluate(
+      (id) => JSON.parse(localStorage.getItem("whiteboard:agent-deliveries") ?? "{}")[id],
+      lostComment.id,
+    );
+    assert.equal(storedLink, refund.deliveryId, "the prompt shows the first delivery");
+
+    // A page that closes while it waits for the response also keeps the prompt
+    const closedRequest = Promise.withResolvers<void>();
+    await page.route(`**${checkoutPath}/feedback`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await route.fetch();
+      closedRequest.resolve();
+    });
+    await prompt.fill("Add a refund label.");
+    await sendPrompt.click();
+    await closedRequest.promise;
+    assert.equal(received.length, sentBefore + 6);
+    await page.reload();
+    await page.unroute(`**${checkoutPath}/feedback`);
+    await connected(page);
+    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
+    const closedPrompt = messages.nth(6);
+    await closedPrompt.getByText("Not confirmed", { exact: true }).waitFor();
+    await closedPrompt.getByRole("button", { name: "Send again" }).click();
+    await closedPrompt.getByText("Delivered", { exact: true }).waitFor();
+    assert.equal(received.length, sentBefore + 6, "the webhook was not sent again");
+    await page.reload();
+    await connected(page);
+    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
+    await closedPrompt.getByText("Delivered", { exact: true }).waitFor();
+    assert.equal(await messages.getByRole("button", { name: "Send again" }).count(), 0);
+    pageLoads.length = 0;
+
+    // New chats are separate threads, and Comments shows each one as an agent chat
+    await chat.getByRole("button", { name: "New chat" }).click();
+    await chat.getByText("Ask the agent to change this board.").waitFor();
+    await prompt.fill("Suggest a title for this board.");
+    await sendPrompt.click();
+    await messages.getByText("Delivered", { exact: true }).waitFor();
+    assert.equal(await messages.count(), 1);
+    const newRoot = (await commentsOf(checkout)).at(-1);
+    assert.ok(newRoot && newRoot.threadId === newRoot.id && newRoot.id !== chatRoot.threadId);
+    const picker = chat.getByLabel("Chat", { exact: true });
+    assert.equal(await picker.inputValue(), newRoot.threadId);
+    assert.equal(received.length, sentBefore + 7);
+
+    await page.getByRole("button", { name: "Comments, 2 open" }).click();
+    const chatThread = comments(page).getByRole("listitem", { name: "Comment 1", exact: true });
+    await chatThread.getByText("Agent chat", { exact: true }).waitFor();
+    await chatThread.getByRole("button", { name: "Reply" }).click();
+    await chatThread.getByLabel("Reply to comment 1").fill("The payments team owns it.");
+    await chatThread.getByRole("button", { name: "Reply" }).click();
+    await chatThread.getByText("The payments team owns it.").waitFor();
+    const ownerReply = (await commentsOf(checkout)).at(-1);
+    assert.equal(ownerReply?.body, "The payments team owns it.");
+    assert.equal(ownerReply.author, "Operator (comment)", "a reply is not a prompt");
+    assert.equal(received.length, sentBefore + 7, "a reply is not sent");
+    await chatThread.getByRole("button", { name: "Resolve" }).click();
+    await page.getByRole("button", { name: "Comments, 1 open" }).waitFor();
+    assert.deepEqual(pageLoads, [], "the page was never reloaded");
+
+    // A reload keeps the chats and their delivery states
+    await page.reload();
+    await connected(page);
+    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
+    await picker.selectOption(chatRoot.threadId);
+    await messages.nth(2).getByText("2 attempts").waitFor();
+    const ownerMessage = messages.nth(7);
+    await ownerMessage.getByText("The payments team owns it.").waitFor();
+    assert.equal(await ownerMessage.getAttribute("data-from"), "operator");
+    assert.equal(await ownerMessage.locator(".delivery").count(), 0);
+    // A new prompt reopens a resolved chat, so agents that list open threads find it.
+    await chat.getByRole("radio", { name: /^None/ }).click();
+    await prompt.fill("Thanks. Add the owner to the box.");
+    await sendPrompt.click();
+    await messages.nth(8).getByText("Delivered", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Comments, 2 open" }).waitFor();
+    const reopened = feedbackEnvelope
+      .parse(JSON.parse(received.at(-1)?.envelope ?? ""))
+      .comments.find(({ threadId }) => threadId === chatRoot.threadId);
+    assert.equal(reopened?.resolved, false);
+    assert.equal(reopened.comments.length, 9);
+    await page.getByRole("button", { name: "Close agent chat" }).click();
+
+    const mobileChat = await context.newPage();
+    watch(mobileChat);
+    await mobileChat.setViewportSize({ width: 390, height: 844 });
+    await mobileChat.goto(`${origin}/boards/${checkout}`);
+    await connected(mobileChat);
+    await mobileChat.getByRole("button", { name: "Agent chat", exact: true }).click();
+    const mobilePanel = mobileChat.getByRole("complementary", { name: "Agent chat" });
+    await mobilePanel.getByLabel("Chat", { exact: true }).selectOption(chatRoot.threadId);
+    const lastMessage = mobilePanel.getByText("Thanks. Add the owner to the box.");
+    await lastMessage.waitFor();
+    // Delivery states load after the messages and make them taller.
+    await mobilePanel.getByText("2 attempts").waitFor();
+    await mobileChat.waitForTimeout(300);
+    const mobileMessages = mobilePanel.locator(".chat-scroll");
+    const chatAtEnd = () =>
+      mobileMessages.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2);
+    assert.ok(await chatAtEnd(), "the chat opens at its latest message");
+    assert.ok(
+      await mobileChat.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      "no horizontal overflow",
+    );
+    const sendBox = await mobilePanel
+      .getByRole("button", { name: "Send", exact: true })
+      .boundingBox();
+    assert.ok(sendBox && sendBox.y + sendBox.height <= 844, "Send is on screen");
+    await screenshot(mobileChat, "02-mobile-ai-chat");
+
+    // New messages don't move a reader who scrolled up, and reopening shows the latest one
+    const scrollTop = () => mobileMessages.evaluate((el) => el.scrollTop);
+    await mobileMessages.hover();
+    await mobileChat.mouse.wheel(0, -5000);
+    await until(async () => (await scrollTop()) === 0, "scrolled to the first message");
+    await agentTool("add_comment", {
+      boardId: checkout,
+      threadId: chatRoot.threadId,
+      author: "Drawing agent",
+      body: "The box now names its owner.",
+    });
+    await mobilePanel.getByText("The box now names its owner.").waitFor();
+    await mobileChat.waitForTimeout(300);
+    assert.equal(await scrollTop(), 0);
+    await mobilePanel.getByRole("button", { name: "Close agent chat" }).click();
+    await mobileChat.getByRole("button", { name: "Agent chat", exact: true }).click();
+    await until(chatAtEnd, "the chat reopens at its latest message");
+
+    for (const viewport of [
+      { width: 844, height: 390 },
+      { width: 900, height: 700 },
+    ]) {
+      await mobileChat.setViewportSize(viewport);
+      const send = mobilePanel.getByRole("button", { name: "Send", exact: true });
+      await send.scrollIntoViewIfNeeded();
+      for (const target of [
+        send,
+        mobileChat.getByRole("button", { name: "Send to agent" }).first(),
+      ]) {
+        const box = await target.boundingBox();
+        assert.ok(
+          box && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
+          `controls fit at ${viewport.width}×${viewport.height}`,
+        );
+      }
+    }
+    await mobileChat.close();
+    await page.goto(`${origin}/boards/${architecture}`);
+    await connected(page);
 
     // Small screens
     const phone = await context.newPage();
@@ -798,7 +1346,7 @@ try {
     assert.deepEqual([...external], [], "no external requests");
     assert.deepEqual(problems, []);
     console.log(
-      "Chromium passed projects and boards, guarded board switches, Mermaid import, live comments, agent delivery with retry, and small screens.",
+      "Chromium passed projects and boards, guarded board switches, Mermaid import, live comments, agent delivery with retry, agent chat over JSON webhooks and MCP, and small screens.",
     );
   } catch (error) {
     for (const context of browser.contexts()) {

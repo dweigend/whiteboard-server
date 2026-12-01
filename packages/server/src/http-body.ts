@@ -11,6 +11,12 @@ export function contentLength(req: Request) {
   return bytes;
 }
 
+export class InvalidJsonError extends HttpError {
+  constructor(message: string) {
+    super(400, message);
+  }
+}
+
 export async function withJson<T>(
   req: Request,
   run: (data: unknown, bytes: number) => T,
@@ -26,7 +32,7 @@ export async function withJson<T>(
   }
   const length = contentLength(req);
   if (length !== undefined && length > cap) throw new HttpError(413, "Request body exceeds limit");
-  if (!req.body) throw new HttpError(400, "JSON body required");
+  if (!req.body) throw new InvalidJsonError("JSON body required");
   const reader = req.body.getReader();
   const releases: Array<() => void> = [];
   try {
@@ -47,12 +53,12 @@ export async function withJson<T>(
     try {
       json = JSON.parse(chunks.join(""));
     } catch {
-      throw new HttpError(400, "Invalid JSON");
+      throw new InvalidJsonError("Invalid JSON");
     }
     return await run(json, bytes);
   } catch (error) {
     if (error instanceof TypeError && String(error).includes("encoded data")) {
-      throw new HttpError(400, "Invalid UTF-8");
+      throw new InvalidJsonError("Invalid UTF-8");
     }
     throw error;
   } finally {

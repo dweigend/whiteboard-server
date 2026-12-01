@@ -10,15 +10,14 @@ import {
 } from "node:fs";
 import { cp, mkdir, mkdtemp, open, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { ASSET_LIMIT, FEEDBACK_PNG_LIMIT, sha256 } from "@whiteboard/shared";
+import { ASSET_LIMIT, type AssetMetadata, FEEDBACK_PNG_LIMIT, sha256 } from "@whiteboard/shared";
 import { assetDirectory, databaseName } from "./database";
 import { HttpError } from "./errors";
 import { HEADER_LIMIT, sniffImage } from "./image-header";
 
-type Asset = { sha256: string; mime: string; size: number; width: number; height: number };
 const uploadGrace = 60 * 60 * 1000;
 
-async function verifyBlob(path: string, asset: Pick<Asset, "size" | "sha256">) {
+async function verifyBlob(path: string, asset: Pick<AssetMetadata, "size" | "sha256">) {
   const blob = Bun.file(path);
   if (!(await blob.exists()) || blob.size !== asset.size)
     throw new Error(`Missing or truncated blob ${asset.sha256}`);
@@ -44,7 +43,7 @@ async function copyDatabaseAssets(database: string, from: string, to: string) {
     if (integrity?.integrity_check !== "ok")
       throw new Error("Backup SQLite integrity check failed");
     for (const asset of db
-      .query<Pick<Asset, "size" | "sha256">, []>("SELECT size, sha256 FROM assets")
+      .query<Pick<AssetMetadata, "size" | "sha256">, []>("SELECT size, sha256 FROM assets")
       .iterate()) {
       const hash = sha256.parse(asset.sha256);
       const path = join(to, hash);
@@ -99,7 +98,7 @@ export class Assets {
 
   get(hash: string) {
     const asset = this.db
-      .query<Asset, [string]>(
+      .query<AssetMetadata, [string]>(
         "SELECT sha256, mime, size, width, height FROM assets WHERE sha256 = ?",
       )
       .get(hash);
@@ -119,7 +118,7 @@ export class Assets {
     stream: ReadableStream<Uint8Array> | null,
     length?: number,
     pngOnly = false,
-  ): Promise<Asset> {
+  ): Promise<AssetMetadata> {
     const limit = pngOnly ? FEEDBACK_PNG_LIMIT : ASSET_LIMIT;
     const tooLarge = () =>
       new HttpError(413, pngOnly ? "Screenshot exceeds 10 MiB" : "Asset exceeds 15 MiB");
@@ -172,6 +171,16 @@ export class Assets {
 
   collect(now = Date.now()) {
     if (this.paused) return 0;
+    // Keep deleted image bytes available for browser undo during the grace period.
+    this.db.run(
+      `DELETE FROM board_assets AS link WHERE kind = 'tombstone'
+        AND NOT EXISTS (
+          SELECT 1 FROM board_tombstones AS tombstone
+          WHERE tombstone.board_id = link.board_id AND tombstone.id = link.owner_id
+            AND tombstone.deletedAt >= ?
+        )`,
+      [now - uploadGrace],
+    );
     const expired = this.db
       .query<{ sha256: string }, [number]>(`SELECT sha256 FROM assets a
       WHERE uploaded_at < ?

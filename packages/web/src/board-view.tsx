@@ -2,6 +2,7 @@ import type { BoardComment } from "@whiteboard/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listComments } from "./api";
 import { Canvas, type CanvasHandlers, type Editor, type View } from "./canvas";
+import { ChatPanel } from "./chat-panel";
 import { CommentFeed, type Thread, groupThreads } from "./comments";
 import { CommentsPanel } from "./comments-panel";
 import { FeedbackPanel } from "./feedback-panel";
@@ -13,7 +14,7 @@ import { RequestError, type Status } from "./sync";
 import { IconButton, message, useReport } from "./ui";
 import type { Workspace } from "./workspace";
 
-export type Panel = "comments" | "feedback";
+export type Panel = "comments" | "chat" | "feedback";
 
 /** Everything that belongs to one open board. Remount it to switch boards. */
 export function BoardView({
@@ -177,6 +178,18 @@ export function BoardView({
           </button>
           <button
             type="button"
+            className="button quiet"
+            aria-label="Agent chat"
+            title="Agent chat"
+            aria-expanded={panel === "chat" && !missing}
+            disabled={missing}
+            onClick={() => togglePanel("chat")}
+          >
+            <Icon name="agent" />
+            <span className="label">Agent chat</span>
+          </button>
+          <button
+            type="button"
             className="button primary"
             aria-label="Send to agent"
             title="Send to agent"
@@ -252,6 +265,20 @@ export function BoardView({
           onEvent={(event) => feed.receive(event)}
           onReload={loadComments}
           onClose={() => togglePanel("comments")}
+        />
+        <ChatPanel
+          hidden={panel !== "chat" || missing}
+          session={session}
+          boardId={boardId}
+          board={board}
+          targets={workspace?.targets}
+          editor={editor}
+          view={view}
+          threads={threads}
+          error={commentsError}
+          onEvent={(event) => feed.receive(event)}
+          onReload={loadComments}
+          onClose={() => togglePanel("chat")}
         />
         <FeedbackPanel
           hidden={panel !== "feedback" || missing}

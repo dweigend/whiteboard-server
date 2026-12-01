@@ -1,0 +1,10 @@
+{
+  "name": "@whiteboard/importer-tldraw",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "bin": { "whiteboard-import-tldraw": "./src/bin.ts" },
+  "dependencies": { "@whiteboard/shared": "workspace:*", "zod": "3.25.76" }
+}

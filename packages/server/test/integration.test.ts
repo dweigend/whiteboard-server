@@ -10,10 +10,14 @@ import {
   REST_LIMIT,
   WS_LIMIT,
   ack,
+  agentBatchResult,
   boardComment,
+  boardElementsPage,
   boardMetadata,
+  boardSummary,
   feedbackDelivery,
   feedbackEnvelope,
+  originOf,
   project,
   scene,
   serverEvent,
@@ -311,8 +315,14 @@ test("two browsers and an agent reconcile, fall back, restore, reconnect and sur
   if (!right) throw new Error("Missing test shape");
   const agentEdit = {
     idempotencyKey: "checkpoint",
-    expectedVersions: { right: right.version },
-    elements: [{ ...right, x: 300, version: right.version + 1 }],
+    operations: [
+      {
+        type: "raw",
+        id: right.id,
+        expectedVersion: right.version,
+        element: { ...right, x: 300, version: right.version + 1 },
+      },
+    ],
   };
   const edit = await post(`${path}/batches`, agentEdit);
   expect(edit.status).toBe(200);
@@ -466,7 +476,13 @@ test("parallel Raw agent updates cannot advance an existing element with only a 
     isDeleted: false,
   };
   expect(
-    (await app.post(route, { idempotencyKey: "create", baseRevision: 0, elements: [rect] })).status,
+    (
+      await app.post(route, {
+        idempotencyKey: "create",
+        baseRevision: 0,
+        operations: [{ type: "raw", id: rect.id, element: rect }],
+      })
+    ).status,
   ).toBe(200);
   const responses = await Promise.all([
     app.post(route, {
@@ -477,8 +493,9 @@ test("parallel Raw agent updates cannot advance an existing element with only a 
     }),
     app.post(route, {
       idempotencyKey: "raw-two",
-      expectedVersions: { [rect.id]: 1 },
-      elements: [{ ...rect, versionNonce: 1 }],
+      operations: [
+        { type: "raw", id: rect.id, expectedVersion: 1, element: { ...rect, versionNonce: 1 } },
+      ],
     }),
   ]);
   expect(responses.map(({ status }) => status)).toEqual([409, 409]);
@@ -495,8 +512,14 @@ test("agent mutations enforce per-element versions and keep the latest 20 restor
       ...(revision === 0
         ? { operations: [{ id: "target", type: "box", expectedVersion: 0 }] }
         : {
-            expectedVersions: { target: revision },
-            elements: [{ ...target, x: revision, version: revision + 1 }],
+            operations: [
+              {
+                type: "raw",
+                id: "target",
+                expectedVersion: revision,
+                element: { ...target, x: revision, version: revision + 1 },
+              },
+            ],
           }),
     });
     expect(response.status).toBe(200);
@@ -599,13 +622,17 @@ test("DSL deletes reject version exhaustion without writing a tombstone", async 
   const create = await app.post(route, {
     idempotencyKey: "near-max",
     baseRevision: 0,
-    elements: ["last-delete", "exhausted"].map((id, i) => ({
-      ...geometry,
+    operations: ["last-delete", "exhausted"].map((id, i) => ({
+      type: "raw",
       id,
-      type: "rectangle",
-      isDeleted: false,
-      version: Number.MAX_SAFE_INTEGER - 2 + i,
-      versionNonce: 0,
+      element: {
+        ...geometry,
+        id,
+        type: "rectangle",
+        isDeleted: false,
+        version: Number.MAX_SAFE_INTEGER - 2 + i,
+        versionNonce: 0,
+      },
     })),
   });
   expect(create.status).toBe(200);
@@ -667,15 +694,6 @@ test("raw mutations require renderer fields through both REST writers and WebSoc
     };
     const envelope = { batchId: type, senderClientId: "test", baseRevision: 0 };
     expect((await app.post(`${app.path}/sync`, { ...envelope, elements: [raw] })).status).toBe(400);
-    expect(
-      (
-        await app.post(`${app.path}/batches`, {
-          idempotencyKey: type,
-          baseRevision: 0,
-          elements: [raw],
-        })
-      ).status,
-    ).toBe(400);
     expect(
       (
         await app.post(`${app.path}/batches`, {
@@ -910,16 +928,6 @@ test("agent raw restore against a tombstone requires a strictly higher version a
             element: { ...created, version: 2, versionNonce: 10, isDeleted: false },
           },
         ],
-      })
-    ).status,
-  ).toBe(409);
-  expect(
-    (
-      await app.post(`${app.path}/batches`, {
-        idempotencyKey: "stale-restore-el",
-        baseRevision: 2,
-        expectedVersions: { target: 2 },
-        elements: [{ ...created, version: 2, versionNonce: 10, isDeleted: false }],
       })
     ).status,
   ).toBe(409);
@@ -1277,11 +1285,12 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
         idempotencyKey: "diagram",
         baseRevision: 0,
         operations: [
-          { type: "box", id: "from", text: "Départ" },
+          { type: "box", id: "from", text: "Départ", origin: "deliv-1" },
           { type: "box", id: "to", text: "Ziel", x: 400 },
           {
             type: "arrow",
             id: "connector",
+            origin: "deliv-1",
             startId: "from",
             endId: "to",
             points: [
@@ -1304,7 +1313,14 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
   await app.patch(`${app.path}/comments/${c.id}`, { resolved: true });
 
   const multipart = new FormData();
-  multipart.set("payload", JSON.stringify({ note: "A \n B", selectedIds: ["from", "from"] }));
+  multipart.set(
+    "payload",
+    JSON.stringify({
+      note: "A \n B",
+      selectedIds: ["from", "from"],
+      screenshotScope: "board",
+    }),
+  );
   multipart.set("screenshot", new Blob([feedbackPng], { type: "image/png" }), "screen.png");
   const postMultipart = (body: FormData) =>
     fetch(app.base + route, { headers: token, method: "POST", body });
@@ -1324,7 +1340,11 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
     targetId: "json",
     pngSha256,
     note: "A \n B",
-    selectedIds: ["from"],
+    selectedIds: ["from", "to", "missing"],
+    screenshotScope: "selection",
+    pixelWidth: 800,
+    pixelHeight: 125,
+    padding: 10,
   });
   expect(json.status).toBe(200);
   const second = feedbackDelivery.parse(await json.json());
@@ -1347,17 +1367,26 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
       pngSha256,
       screenshotUrl: `https://canvas.example/whiteboard/api/assets/${pngSha256}`,
       note: "A \n B",
-      selectedIds: ["from"],
+      selectedIds: result === receipt ? ["from"] : ["from", "to", "missing"],
+      screenshotScope: result === receipt ? "board" : "selection",
       arrows: [
         {
           id: "connector",
+          origin: "deliv-1",
           from: { elementId: "from", text: "Départ" },
           to: { elementId: "to", text: "Ziel" },
         },
       ],
       comments: [{ threadId: c.id, resolved: true, orphaned: false, anchor: c.anchor }],
     });
-    expect(envelope.items).toContainEqual(expect.objectContaining({ id: "from", text: "Départ" }));
+    expect(envelope.selectionBounds).toEqual(
+      result === receipt
+        ? { x: 0, y: 0, width: 160, height: 88 }
+        : { x: 0, y: 0, width: 560, height: 88, pixelWidth: 800, pixelHeight: 125, padding: 10 },
+    );
+    expect(envelope.items).toContainEqual(
+      expect.objectContaining({ id: "from", text: "Départ", origin: "deliv-1" }),
+    );
     expect(record.headers.get("X-Whiteboard-Delivery-Id")).toBe(result.deliveryId);
     const timestamp = record.headers.get("X-Whiteboard-Timestamp");
     expect(timestamp).toMatch(/^\d+$/);
@@ -1386,6 +1415,39 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
   );
   expect((await postMultipart(multipart)).status).toBe(413);
   expect(captures).toHaveLength(2);
+});
+
+test("feedback rejects contradictory screenshot inputs before dispatch", async () => {
+  let sends = 0;
+  const hook = receiver(() => {
+    sends++;
+    return new Response(null, { status: 204 });
+  });
+  const app = launch(await fixture(), {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: hook }]),
+  });
+  const route = `${app.path}/feedback`;
+  const sha256 = new Bun.CryptoHasher("sha256").update(feedbackPng).digest("hex");
+  for (const input of [
+    { screenshotScope: "none", pngSha256: sha256 },
+    { screenshotScope: "selection", selectedIds: [] },
+    { screenshotScope: "board", pixelWidth: 1 },
+    { pixelHeight: 1 },
+    { screenshotScope: "none", padding: 0 },
+  ]) {
+    expect((await app.post(route, { targetId: "hook", ...input })).status).toBe(400);
+  }
+  const multipart = new FormData();
+  multipart.set("payload", JSON.stringify({ targetId: "hook", screenshotScope: "none" }));
+  multipart.set("screenshot", new Blob([feedbackPng], { type: "image/png" }), "screen.png");
+  const response = await fetch(app.base + route, {
+    headers: token,
+    method: "POST",
+    body: multipart,
+  });
+  expect(response.status).toBe(400);
+  expect(await (await app.get(route)).json()).toEqual([]);
+  expect(sends).toBe(0);
 });
 
 test("feedback stores pending before sending, refuses redirects, retries unchanged and pins screenshots until deletion", async () => {
@@ -1450,6 +1512,7 @@ test("feedback stores pending before sending, refuses redirects, retries unchang
   expect(redirected).toBe(0);
   const first = attempts[0];
   if (!first) throw new Error("Missing first attempt");
+  expect(feedbackEnvelope.parse(JSON.parse(first.wire)).selectionBounds).toBeNull();
   expect(first.pending).toEqual({ status: "pending", attempts: 1, envelope_json: first.wire });
   expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(0);
   await app.patch(path, { name: "After", feedbackTargetId: null });
@@ -1557,6 +1620,68 @@ test("feedback retains only the newest 50 completed deliveries and signs only wi
   expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(1);
 });
 
+test("feedback frees pruned keyed screenshots and replays compacted receipts", async () => {
+  let sends = 0;
+  const hook = receiver(() => new Response(null, { status: ++sends === 1 ? 500 : 204 }));
+  const directory = await fixture();
+  const app = launch(directory, {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: hook, format: "json" }]),
+  });
+  const route = `${app.path}/feedback`;
+  const send = (input: object) => app.post(route, { targetId: "hook", ...input });
+  const receipts = [];
+  for (let i = 0; i < 52; i++) {
+    // The tEXt chunk makes each screenshot a distinct PNG asset.
+    const data = Buffer.from(`tEXtDelivery\0${i}`);
+    const chunk = Buffer.alloc(data.length + 8);
+    chunk.writeUInt32BE(data.length - 4);
+    data.copy(chunk, 4);
+    chunk.writeUInt32BE(Bun.hash.crc32(data), data.length + 4);
+    const upload = await fetch(`${app.base}/api/assets`, {
+      method: "POST",
+      headers: token,
+      body: Buffer.concat([feedbackPng.subarray(0, -12), chunk, feedbackPng.subarray(-12)]),
+    });
+    expect(upload.status).toBe(201);
+    const { sha256 } = await upload.json();
+    const response = await send({ idempotencyKey: `key-${i}`, pngSha256: sha256 });
+    expect(response.status).toBe(i === 0 ? 502 : 200);
+    receipts.push(feedbackDelivery.parse(await response.json()));
+  }
+  expect((await send({})).status).toBe(200);
+  using db = new Database(join(directory, databaseName));
+  const rows = db
+    .query(
+      "SELECT id FROM feedback_deliveries WHERE envelope_json = '' AND screenshot_sha256 IS NULL ORDER BY rowid",
+    )
+    .values();
+  expect(rows).toEqual(receipts.slice(0, 3).map(({ deliveryId }) => [deliveryId]));
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(3);
+  const [first, second, third, retained] = receipts;
+  if (!first || !second || !third || !retained) throw new Error("Missing feedback receipts");
+  for (const { pngSha256 } of [first, second, third]) {
+    expect((await app.get(`/api/assets/${pngSha256}`)).status).toBe(404);
+  }
+  expect((await app.get(`/api/assets/${retained.pngSha256}`)).status).toBe(200);
+  const replay = await send({ idempotencyKey: "key-0", pngSha256: first.pngSha256 });
+  expect(replay.status).toBe(502);
+  expect(feedbackDelivery.parse(await replay.json())).toEqual({ ...first, pngSha256: null });
+  expect((await app.post(`${route}/${first.deliveryId}/retry`, {})).status).toBe(404);
+  expect(sends).toBe(53);
+
+  db.run(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 450)
+    INSERT INTO feedback_deliveries
+      (id, board_id, target_id, status, attempts, envelope_json, created_at, updated_at, idempotency_key)
+    SELECT 'old-' || i, 'default', 'hook', 'delivered', 1, '{}', i, i, 'old-' || i FROM n`);
+  expect((await send({})).status).toBe(200);
+  expect(
+    db.query("SELECT COUNT(*) FROM feedback_deliveries WHERE idempotency_key IS NOT NULL").values(),
+  ).toEqual([[500]]);
+  expect(
+    db.query("SELECT id FROM feedback_deliveries WHERE id IN ('old-1', 'old-2', 'old-3')").values(),
+  ).toEqual([["old-3"]]);
+});
+
 test("a second server cannot recover deliveries in an active data directory", async () => {
   const received = Promise.withResolvers<string | null>();
   const complete = Promise.withResolvers<void>();
@@ -1650,6 +1775,7 @@ test("the metadata migration preserves a pre-M2 board and scene", async () => {
       CREATE TABLE board_layers (board_id TEXT NOT NULL REFERENCES boards(id), id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (board_id, id));
       CREATE TABLE board_elements (board_id TEXT NOT NULL REFERENCES boards(id), id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (board_id, id));
       CREATE TABLE board_tombstones (board_id TEXT NOT NULL REFERENCES boards(id), id TEXT NOT NULL, version INTEGER NOT NULL, versionNonce INTEGER NOT NULL, deletedAt INTEGER NOT NULL, deleted_revision INTEGER NOT NULL, PRIMARY KEY (board_id, id));
+      CREATE TABLE board_commands (board_id TEXT NOT NULL REFERENCES boards(id), channel TEXT NOT NULL, command_id TEXT NOT NULL, digest TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY (board_id, channel, command_id));
       CREATE TABLE assets (sha256 TEXT PRIMARY KEY, mime TEXT NOT NULL, size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, uploaded_at INTEGER NOT NULL);
     `);
     db.run("INSERT INTO board_elements VALUES ('default', 'shape', ?)", [
@@ -1681,6 +1807,8 @@ test("the metadata migration preserves a pre-M2 board and scene", async () => {
     { version: 1 },
     { version: 2 },
     { version: 3 },
+    { version: 4 },
+    { version: 5 },
   ]);
 });
 
@@ -1720,4 +1848,589 @@ test("multipart streams split delimiters and retains delimiter-like screenshot b
   );
   expect(result.note).toBe("ä");
   expect(result.pngSha256).toBe(new Bun.CryptoHasher("sha256").update(png).digest("hex"));
+});
+
+test("semantic updates preserve element data, validate results and report version conflicts", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/batches`;
+  const create = {
+    idempotencyKey: "create",
+    baseRevision: 0,
+    operations: [
+      { type: "frame", id: "frame", name: "First", origin: "delivery" },
+      {
+        type: "text",
+        id: "text",
+        x: 5,
+        y: 10,
+        text: "First",
+        frameId: "frame",
+        origin: "delivery",
+      },
+    ],
+  };
+  const initial = await app.post(route, { ...create, elements: [] });
+  expect(initial.status).toBe(400);
+  const created = agentBatchResult.parse(await (await app.post(route, create)).json());
+  const text = created.canonicalElements.find((el) => el.id === "text");
+  if (!text || text.isDeleted) throw new Error("Missing test text");
+  expect(originOf(text)).toBe("delivery");
+
+  const customData = {
+    plugin: { nested: [1, { enabled: true }] },
+    whiteboard: { layerId: "notes", extra: ["keep"], origin: "delivery" },
+  };
+  const prior = {
+    ...text,
+    version: 2,
+    versionNonce: 421,
+    customData,
+    groupIds: ["g"],
+    extra: { value: 42 },
+  };
+  expect(
+    (
+      await app.post(route, {
+        idempotencyKey: "raw",
+        operations: [{ type: "raw", id: text.id, expectedVersion: 1, element: prior }],
+      })
+    ).status,
+  ).toBe(200);
+
+  const update = {
+    idempotencyKey: "update",
+    operations: [
+      {
+        type: "update",
+        id: "text",
+        expectedVersion: 2,
+        text: "New",
+        origin: "new-delivery",
+        locked: true,
+        x: 55,
+        frameId: null,
+        opacity: 60,
+      },
+    ],
+  };
+  const response = await app.post(route, update);
+  expect(response.status).toBe(200);
+  const result = agentBatchResult.parse(await response.json());
+  expect(result.canonicalElements).toEqual([
+    {
+      ...prior,
+      version: 3,
+      text: "New",
+      originalText: "New",
+      customData: {
+        ...customData,
+        whiteboard: { ...customData.whiteboard, origin: "new-delivery" },
+      },
+      locked: true,
+      x: 55,
+      frameId: null,
+      opacity: 60,
+    },
+  ]);
+  expect(agentBatchResult.parse(await (await app.post(route, update)).json())).toEqual({
+    ...result,
+    replayed: true,
+  });
+  const patch = (id: string, expectedVersion: number, fields: object = { locked: true }) =>
+    app.post(route, {
+      idempotencyKey: "failed",
+      operations: [{ type: "update", id, expectedVersion, ...fields }],
+    });
+  expect((await patch("text", 2)).status).toBe(409);
+  expect((await patch("missing", 2)).status).toBe(404);
+  expect((await patch("text", 3, { text: "data:image/png;base64,abc" })).status).toBe(400);
+  expect((await patch("text", 3, { frameId: "missing" })).status).toBe(400);
+  expect((await app.snapshot()).revision).toBe(3);
+  expect(
+    (
+      await app.post(route, {
+        idempotencyKey: "delete",
+        operations: [{ type: "delete", id: "text", expectedVersion: 3 }],
+      })
+    ).status,
+  ).toBe(200);
+  expect((await patch("text", 4)).status).toBe(404);
+});
+
+test("board reads summarize live content and paginate combined element filters", async () => {
+  const app = launch(await fixture());
+  const summary = async () =>
+    boardSummary.parse(await (await app.get(`${app.path}/summary`)).json());
+  expect(await summary()).toMatchObject({
+    revision: 0,
+    bounds: null,
+    elementCount: 0,
+    countsByType: {},
+    frames: [],
+    textItems: [],
+  });
+  const route = `${app.path}/batches`;
+  const response = await app.post(route, {
+    idempotencyKey: "diagram",
+    baseRevision: 0,
+    operations: [
+      { type: "frame", id: "frame", name: "Plan", width: 500, height: 300 },
+      { type: "box", id: "b", frameId: "frame", origin: "delivery", width: 70, height: 80, x: 25 },
+      {
+        type: "box",
+        id: "a",
+        frameId: "frame",
+        origin: "delivery",
+        width: 70,
+        height: 80,
+        x: 20,
+        text: "W".repeat(200),
+      },
+      { type: "box", id: "outside", origin: "delivery", x: 800 },
+      { type: "box", id: "discard", frameId: "frame", origin: "delivery", x: 200 },
+      { type: "arrow", id: "arrow", startId: "a" },
+    ],
+  });
+  expect(response.status).toBe(200);
+  expect(agentBatchResult.parse(await response.json()).diagnostics).toEqual([
+    { type: "text_overflow", elementId: "a_text", containerId: "a" },
+    { type: "overlap", elementIds: ["a", "b"] },
+  ]);
+  const next = await app.post(route, {
+    idempotencyKey: "adjust",
+    baseRevision: 1,
+    operations: [
+      { type: "update", id: "b", x: 100 },
+      { type: "delete", id: "discard" },
+      { type: "delete", id: "a" },
+    ],
+  });
+  expect(next.status).toBe(200);
+  expect(agentBatchResult.parse(await next.json()).diagnostics).toEqual([
+    { type: "broken_arrow_reference", elementId: "arrow", endpoint: "start" },
+    { type: "text_overflow", elementId: "a_text" },
+  ]);
+  expect(
+    (
+      await app.post(route, {
+        idempotencyKey: "replace",
+        baseRevision: 2,
+        operations: [
+          {
+            type: "box",
+            id: "a",
+            frameId: "frame",
+            origin: "delivery",
+            width: 70,
+            height: 80,
+            x: 20,
+          },
+        ],
+      })
+    ).status,
+  ).toBe(200);
+
+  const comments = `${app.path}/comments`;
+  const resolved = boardComment.parse(await (await app.post(comments, { body: "Done" })).json());
+  expect((await app.patch(`${comments}/${resolved.id}`, { resolved: true })).status).toBe(200);
+  expect((await app.post(comments, { body: "Pending" })).status).toBe(201);
+  expect(await summary()).toEqual({
+    boardId: "default",
+    name: "Whiteboard",
+    revision: 3,
+    elementCount: 6,
+    countsByType: { frame: 1, rectangle: 3, arrow: 1, text: 1 },
+    frames: [
+      { id: "frame", name: "Plan", bounds: { x: 0, y: 0, width: 500, height: 300 }, childCount: 3 },
+    ],
+    textItems: [{ id: "a_text", text: `${"W".repeat(159)}…`, containerId: null }],
+    arrowCount: 1,
+    commentCounts: { open: 1, resolved: 1 },
+    bounds: { x: 0, y: 0, width: 960, height: 300 },
+  });
+
+  const filtered = `${app.path}/elements?type=rectangle&frameId=frame&origin=delivery&ids=b,discard,a,outside&limit=1`;
+  const page = async (url: string) => boardElementsPage.parse(await (await app.get(url)).json());
+  const first = await page(filtered);
+  expect(first).toMatchObject({ revision: 3, total: 2, nextCursor: 1, elements: [{ id: "a" }] });
+  expect(await page(`${filtered}&cursor=${first.nextCursor}`)).toMatchObject({
+    revision: 3,
+    total: 2,
+    nextCursor: null,
+    elements: [{ id: "b" }],
+  });
+  expect(await page(`${filtered}&cursor=2`)).toEqual({
+    revision: 3,
+    total: 2,
+    nextCursor: null,
+    elements: [],
+  });
+  for (const query of ["limit=501", "limit=0", "cursor=-1", "ids=b,,a", "type=invalid"]) {
+    expect((await app.get(`${app.path}/elements?${query}`)).status).toBe(400);
+  }
+  for (const path of ["elements", "summary"]) {
+    expect((await app.get(`/api/boards/missing/${path}`)).status).toBe(404);
+    expect((await fetch(`${app.base}${app.path}/${path}`)).status).toBe(401);
+  }
+});
+
+test("browser receipt retention keeps the newest 200 per board and preserves agent and restore keys", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const batch = { elements: [{ id: "deleted", isDeleted: true, version: 1, versionNonce: 0 }] };
+  const sync = (board: string, batchId: string) =>
+    app.post(`${board}/sync`, {
+      ...batch,
+      batchId,
+      senderClientId: "browser",
+      baseRevision: 0,
+    });
+  const other = boardMetadata.parse(
+    await (await app.post("/api/boards", { name: "Other" })).json(),
+  );
+  expect((await sync(`/api/boards/${other.id}`, "other")).status).toBe(200);
+  const agent = {
+    idempotencyKey: "retained-agent",
+    baseRevision: 0,
+    operations: [{ type: "box", id: "box" }],
+  };
+  expect((await app.post(`${app.path}/batches`, agent)).status).toBe(200);
+  const [{ id: snapshot } = { id: "" }] = (await (
+    await app.get(`${app.path}/snapshots`)
+  ).json()) as { id: string }[];
+  const restore = { idempotencyKey: "retained-restore", expectedRevision: 1 };
+  const restoreRoute = `${app.path}/snapshots/${snapshot}/restore`;
+  expect((await app.post(restoreRoute, restore)).status).toBe(200);
+  for (let i = 0; i < 202; i++) {
+    expect((await sync(app.path, `sync-${i}`)).status).toBe(200);
+  }
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  const receipts = db
+    .query(
+      "SELECT command_id FROM board_commands WHERE board_id = 'default' AND channel = 'browser' ORDER BY rowid",
+    )
+    .values();
+  expect(receipts).toEqual(Array.from({ length: 200 }, (_, i) => [`sync-${i + 2}`]));
+  expect(
+    db.query("SELECT board_id FROM board_commands WHERE command_id = 'other'").values(),
+  ).toEqual([[other.id]]);
+  expect(ack.parse(await (await sync(app.path, "sync-2")).json()).replayed).toBe(true);
+  expect(ack.parse(await (await app.post(`${app.path}/batches`, agent)).json()).replayed).toBe(
+    true,
+  );
+  expect(ack.parse(await (await app.post(restoreRoute, restore)).json()).replayed).toBe(true);
+});
+
+test("image GC expires the undo link and collects the image when its last snapshot expires", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const upload = await fetch(`${app.base}/api/assets`, {
+    method: "POST",
+    headers: token,
+    body: svg,
+  });
+  expect(upload.status).toBe(201);
+  const { sha256 } = (await upload.json()) as { sha256: string };
+  const route = `${app.path}/batches`;
+  const submit = (baseRevision: number, operation: object) =>
+    app.post(route, {
+      idempotencyKey: `agent-${baseRevision}`,
+      baseRevision,
+      operations: [operation],
+    });
+  expect((await submit(0, { type: "image", id: "image", fileId: sha256 })).status).toBe(200);
+  expect((await submit(1, { type: "delete", id: "image" })).status).toBe(200);
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  const links = () =>
+    db.query("SELECT kind FROM board_assets WHERE sha256 = ? ORDER BY kind").values(sha256);
+  const recent = Date.now();
+  const afterGrace = recent + 3_600_001;
+  expect(app.instance.assets.collect(recent)).toBe(0);
+  expect(links()).toEqual([["snapshot"], ["tombstone"]]);
+  expect(app.instance.assets.collect(afterGrace)).toBe(0);
+  expect(links()).toEqual([["snapshot"]]);
+  for (let revision = 2; revision < 22; revision++) {
+    expect((await submit(revision, { type: "box", id: `box-${revision}` })).status).toBe(200);
+  }
+  expect(links()).toEqual([]);
+  expect(app.instance.assets.collect(afterGrace)).toBe(1);
+  expect((await app.get(`/api/assets/${sha256}`)).status).toBe(404);
+  expect((await app.snapshot()).tombstones).toMatchObject([{ id: "image", deletedRevision: 2 }]);
+});
+
+test("semantic updates validate patch fields and keep bound labels centered", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/batches`;
+  const send = (idempotencyKey: string, baseRevision: number, operations: object[]) =>
+    app.post(route, { idempotencyKey, baseRevision, operations });
+  const seed = await send("seed", 0, [
+    { type: "box", id: "box", text: "Old" },
+    { type: "box", id: "plain" },
+    { type: "arrow", id: "arrow" },
+  ]);
+  expect(seed.status).toBe(200);
+  const initial = agentBatchResult.parse(await seed.json());
+  const originalLabel = initial.canonicalElements.find(({ id }) => id === "box_text");
+  if (!originalLabel) throw new Error("Missing bound label");
+
+  for (const patch of [
+    { id: "box" },
+    { id: "arrow", width: 1 },
+    { id: "plain", text: "Unbound" },
+    { id: "box", name: "Not a frame" },
+  ]) {
+    expect((await send("invalid", 1, [{ type: "update", ...patch }])).status).toBe(400);
+  }
+  expect((await app.snapshot()).revision).toBe(1);
+
+  const moved = await send("move", 1, [
+    { type: "update", id: "box", x: 200, y: 100, text: "New\nLabel" },
+  ]);
+  expect(moved.status).toBe(200);
+  const result = agentBatchResult.parse(await moved.json());
+  expect(result.accepted).toEqual(["box", "box_text"]);
+  expect(result.canonicalElements.find(({ id }) => id === "box")).not.toHaveProperty("text");
+  expect(result.canonicalElements.find(({ id }) => id === "box_text")).toMatchObject({
+    version: originalLabel.version + 1,
+    containerId: "box",
+    text: "New\nLabel",
+    originalText: "New\nLabel",
+    x: 205,
+    y: 121,
+  });
+
+  const resized = await send("resize", 2, [{ type: "update", id: "box", width: 200, height: 100 }]);
+  expect(resized.status).toBe(200);
+  expect((await app.snapshot()).elements.find(({ id }) => id === "box_text")).toMatchObject({
+    version: originalLabel.version + 2,
+    x: 225,
+    y: 127,
+    text: "New\nLabel",
+  });
+});
+
+test("container text updates check the bound label version after a browser edit", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/batches`;
+  const seed = await app.post(route, {
+    idempotencyKey: "seed",
+    baseRevision: 0,
+    operations: [{ type: "box", id: "box", text: "Original" }],
+  });
+  expect(seed.status).toBe(200);
+  const elements = agentBatchResult.parse(await seed.json()).canonicalElements;
+  const box = elements.find(({ id }) => id === "box");
+  const label = elements.find(({ id }) => id === "box_text");
+  if (!box || !label || label.isDeleted) throw new Error("Missing box label");
+  const browser = await connect(app.base, 1, await browserIdentity(app.base));
+  browser.send("edit-label", 1, [
+    {
+      ...label,
+      version: label.version + 1,
+      text: "Browser edit",
+      originalText: "Browser edit",
+    },
+  ]);
+  expect(await browser.next("ack")).toMatchObject({ revision: 2, accepted: [label.id] });
+
+  const edit = { type: "update", id: box.id, expectedVersion: box.version, text: "Agent edit" };
+  const submit = (operation: object, baseRevision?: number) =>
+    app.post(route, { idempotencyKey: "edit-box", baseRevision, operations: [operation] });
+  const stale = { ...edit, expectedTextVersion: label.version };
+  for (const baseRevision of [undefined, 2]) {
+    const response = await submit(stale, baseRevision);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ currentRevision: 2 });
+  }
+  expect((await submit(edit)).status).toBe(400);
+  expect(
+    (await submit({ ...edit, text: undefined, expectedTextVersion: label.version + 1 })).status,
+  ).toBe(400);
+  expect((await app.snapshot()).elements).toContainEqual(
+    expect.objectContaining({ id: label.id, text: "Browser edit", version: label.version + 1 }),
+  );
+  expect((await submit({ ...edit, expectedTextVersion: label.version + 1 })).status).toBe(200);
+  const updated = (await app.snapshot()).elements.find(({ id }) => id === label.id);
+  expect(updated).toMatchObject({ text: "Agent edit", version: label.version + 2 });
+  expect(updated).not.toHaveProperty("expectedTextVersion");
+  expect((await app.snapshot()).elements.find(({ id }) => id === box.id)).not.toHaveProperty(
+    "expectedTextVersion",
+  );
+});
+
+test("agent batches report version conflicts before missing live updates in either order", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/batches`;
+  const submit = (idempotencyKey: string, operations: object[], baseRevision?: number) =>
+    app.post(route, { idempotencyKey, operations, baseRevision });
+  expect(
+    (
+      await submit(
+        "seed",
+        [
+          { type: "box", id: "live", text: "Label" },
+          { type: "delete", id: "deleted" },
+        ],
+        0,
+      )
+    ).status,
+  ).toBe(200);
+  const missing = { type: "update", id: "missing", expectedVersion: 0, x: 1 };
+  expect((await submit("missing", [missing])).status).toBe(404);
+  for (const stale of [
+    { type: "update", id: "live", expectedVersion: 0, x: 1 },
+    { type: "update", id: "live", expectedVersion: 2, expectedTextVersion: 0, text: "Stale" },
+    { type: "update", id: "deleted", expectedVersion: 0, x: 1 },
+  ]) {
+    const first = await submit("conflict", [missing, stale]);
+    const second = await submit("conflict", [stale, missing]);
+    expect([first.status, second.status]).toEqual([409, 409]);
+    expect(await first.json()).toEqual(await second.json());
+  }
+  expect((await submit("conflict", [{ ...missing, expectedVersion: 1 }], 0)).status).toBe(409);
+  expect((await app.snapshot()).revision).toBe(1);
+});
+
+test("deleting an arrow target reports the binding repaired by the server", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/batches`;
+  const submit = (idempotencyKey: string, baseRevision: number, operations: object[]) =>
+    app.post(route, { idempotencyKey, baseRevision, operations });
+  expect(
+    (
+      await submit("seed", 0, [
+        { type: "box", id: "target" },
+        { type: "arrow", id: "arrow", endId: "target" },
+      ])
+    ).status,
+  ).toBe(200);
+  for (const replayed of [undefined, true]) {
+    const response = await submit("delete", 1, [{ type: "delete", id: "target" }]);
+    expect(response.status).toBe(200);
+    const result = agentBatchResult.parse(await response.json());
+    if (replayed) expect(result.replayed).toBe(true);
+    else expect(result.replayed).toBeUndefined();
+    expect(result.diagnostics).toEqual([
+      { type: "broken_arrow_reference", elementId: "arrow", endpoint: "end" },
+    ]);
+    expect(result.canonicalElements).toContainEqual(
+      expect.objectContaining({ id: "arrow", endBinding: null }),
+    );
+  }
+});
+
+test("agent layout diagnostics prioritize changed shapes on boards with free arrows", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/batches`;
+  expect(
+    (
+      await app.post(route, {
+        idempotencyKey: "seed",
+        baseRevision: 0,
+        operations: [
+          ...Array.from({ length: 25 }, (_, i) => ({ type: "arrow", id: `arrow-${i}` })),
+          { type: "box", id: "old-a", x: 800, text: "W".repeat(200) },
+          { type: "box", id: "old-b", x: 805 },
+        ],
+      })
+    ).status,
+  ).toBe(200);
+
+  const batch = {
+    idempotencyKey: "new-shapes",
+    baseRevision: 1,
+    operations: [
+      { type: "box", id: "new-a", text: "W".repeat(200) },
+      { type: "box", id: "new-b", x: 10 },
+    ],
+  };
+  for (const replayed of [undefined, true] as const) {
+    const response = await app.post(route, batch);
+    expect(response.status).toBe(200);
+    const result = agentBatchResult.parse(await response.json());
+    if (replayed) expect(result.replayed).toBe(true);
+    else expect(result.replayed).toBeUndefined();
+    expect(result.diagnostics).toEqual([
+      { type: "text_overflow", elementId: "new-a_text", containerId: "new-a" },
+      { type: "overlap", elementIds: ["new-a", "new-b"] },
+    ]);
+  }
+});
+
+test("feedback replays pending and delivered receipts and includes frame children and labels in bounds", async () => {
+  const started = Promise.withResolvers<unknown>();
+  const release = Promise.withResolvers<void>();
+  let sends = 0;
+  const receiver = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      sends++;
+      started.resolve(await req.json());
+      await release.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  const directory = await fixture();
+  const app = launch(directory, {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: receiver.url.href, format: "json" }]),
+  });
+  const route = `${app.path}/feedback`;
+  const input = {
+    idempotencyKey: "same-feedback",
+    targetId: "hook",
+    expectedRevision: 2,
+    selectedIds: ["frame"],
+  };
+  try {
+    const batch = (idempotencyKey: string, baseRevision: number, operations: object[]) =>
+      app.post(`${app.path}/batches`, { idempotencyKey, baseRevision, operations });
+    expect(
+      (
+        await batch("seed", 0, [
+          { type: "frame", id: "frame", width: 100, height: 100 },
+          { type: "box", id: "box", frameId: "frame", x: 90, text: "Child" },
+        ])
+      ).status,
+    ).toBe(200);
+    expect(
+      (await batch("label", 1, [{ type: "update", id: "box_text", frameId: null, x: 270 }])).status,
+    ).toBe(200);
+
+    const posting = app.post(route, input);
+    const envelope = feedbackEnvelope.parse(
+      await Promise.race([
+        started.promise,
+        posting.then(async (response) => {
+          throw new Error(await response.clone().text());
+        }),
+      ]),
+    );
+    expect(envelope.screenshotScope).toBe("none");
+    expect(envelope.selectionBounds).toEqual({ x: 0, y: 0, width: 420, height: 100 });
+
+    const duplicate = await app.post(route, input);
+    expect(duplicate.status).toBe(202);
+    expect(feedbackDelivery.parse(await duplicate.json())).toMatchObject({
+      deliveryId: envelope.deliveryId,
+      status: "pending",
+    });
+    release.resolve();
+    const first = await posting;
+    expect(first.status).toBe(200);
+    const receipt = feedbackDelivery.parse(await first.json());
+    expect(receipt.deliveryId).toBe(envelope.deliveryId);
+
+    expect(
+      (await batch("edit", 2, [{ type: "update", id: "frame", name: "Changed" }])).status,
+    ).toBe(200);
+    const repeated = await app.post(route, input);
+    expect(repeated.status).toBe(200);
+    expect(feedbackDelivery.parse(await repeated.json())).toEqual(receipt);
+    expect(sends).toBe(1);
+    expect(await (await app.get(route)).json()).toEqual([receipt]);
+  } finally {
+    release.resolve();
+    await receiver.stop(true);
+  }
 });

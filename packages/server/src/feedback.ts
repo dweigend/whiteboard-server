@@ -1,13 +1,16 @@
 import type { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
-import type {
-  BoardComment,
-  FeedbackDelivery,
-  FeedbackEnvelope,
-  FeedbackTargetConfig,
-  LiveElement,
-  Scene,
-  sendFeedback,
+import {
+  type BoardComment,
+  type FeedbackDelivery,
+  type FeedbackEnvelope,
+  type FeedbackTargetConfig,
+  type LiveElement,
+  type Scene,
+  contentBounds,
+  feedbackDeliverySelection,
+  originOf,
+  type sendFeedback,
 } from "@whiteboard/shared";
 import type { z } from "zod";
 import type { Assets } from "./assets";
@@ -16,6 +19,7 @@ import type { Comments } from "./comments";
 import { HttpError } from "./errors";
 
 const historyLimit = 50;
+const keyedReceiptLimit = 500;
 const fields = `id AS deliveryId, board_id AS boardId, target_id AS targetId, status, attempts,
   http_status AS httpStatus, last_error AS lastError, screenshot_sha256 AS pngSha256,
   created_at AS createdAt, updated_at AS updatedAt`;
@@ -43,6 +47,7 @@ function summarize({ elements }: Scene) {
   for (const el of elements) {
     const item = {
       id: el.id,
+      origin: originOf(el),
       type: el.type,
       text: text(el),
       x: el.x ?? 0,
@@ -62,6 +67,24 @@ function summarize({ elements }: Scene) {
     }
   }
   return { items, arrows };
+}
+
+function selectedBounds(elements: Scene["elements"], selectedIds: readonly string[]) {
+  const selected = new Set(selectedIds);
+  if (!selected.size) return null;
+  const children = new Map<string, string[]>();
+  for (const el of elements) {
+    for (const parent of [el.frameId, el.type === "text" ? el.containerId : null]) {
+      if (!parent) continue;
+      const ids = children.get(parent) ?? [];
+      ids.push(el.id);
+      children.set(parent, ids);
+    }
+  }
+  for (const id of selected) {
+    for (const child of children.get(id) ?? []) selected.add(child);
+  }
+  return contentBounds(elements.filter((el) => selected.has(el.id)));
 }
 
 function threads(comments: BoardComment[]): FeedbackEnvelope["comments"] {
@@ -123,22 +146,54 @@ export class Feedback {
     return target;
   }
 
-  list(board: string) {
+  private history<T>(board: string, projection: string) {
     this.boards.getBoard(board);
     return this.db
-      .query<FeedbackDelivery, [string, number]>(`SELECT ${fields}
+      .query<T, [string, number]>(`SELECT ${projection}
       FROM feedback_deliveries WHERE board_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
       .all(board, historyLimit);
   }
 
+  list(board: string) {
+    return this.history<FeedbackDelivery>(board, fields);
+  }
+
+  listWithSelection(board: string) {
+    const selection = `json_object(
+      'boardRevision', json_extract(envelope_json, '$.boardRevision'),
+      'selectedIds', json_extract(envelope_json, '$.selectedIds'),
+      'selectionBounds', json_extract(envelope_json, '$.selectionBounds')
+    ) AS selectionJson`;
+    return this.history<FeedbackDelivery & { selectionJson: string }>(
+      board,
+      `${fields}, ${selection}`,
+    ).map(({ selectionJson, ...delivery }) => ({
+      ...delivery,
+      ...feedbackDeliverySelection.parse(JSON.parse(selectionJson)),
+    }));
+  }
+
   private prune(board: string) {
+    const completed = `SELECT rowid FROM feedback_deliveries
+      WHERE board_id = ? AND status IN ('delivered', 'failed')`;
+    const olderThan = "ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?";
     this.db.run(
-      `
-      DELETE FROM feedback_deliveries WHERE rowid IN (
-        SELECT rowid FROM feedback_deliveries WHERE board_id = ? AND status IN ('delivered', 'failed')
-        ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
-      )
-    `,
+      `DELETE FROM feedback_deliveries WHERE idempotency_key IS NULL AND rowid IN (
+        ${completed} ${olderThan}
+      )`,
+      [board, historyLimit],
+    );
+    this.db.run(
+      `DELETE FROM feedback_deliveries WHERE rowid IN (
+        ${completed} AND idempotency_key IS NOT NULL ${olderThan}
+      )`,
+      [board, keyedReceiptLimit],
+    );
+    this.db.run(
+      `UPDATE feedback_deliveries SET envelope_json = '', screenshot_sha256 = NULL
+      WHERE idempotency_key IS NOT NULL AND envelope_json <> '' AND rowid IN (
+        ${completed} ${olderThan}
+      )`,
       [board, historyLimit],
     );
   }
@@ -159,6 +214,9 @@ export class Feedback {
 
   private envelope(scene: Scene, input: FeedbackInput, deliveryId: string): FeedbackEnvelope {
     const pngSha256 = input.pngSha256 ?? null;
+    const screenshot = pngSha256 ? this.assets.screenshot(pngSha256).asset : undefined;
+    const screenshotScope = pngSha256 ? (input.screenshotScope ?? "board") : "none";
+    const bounds = selectedBounds(scene.elements, input.selectedIds);
     return {
       schemaVersion: 1,
       deliveryId,
@@ -169,28 +227,45 @@ export class Feedback {
       boardRevision: scene.revision,
       note: input.note,
       selectedIds: input.selectedIds,
+      selectionBounds: bounds && {
+        ...bounds,
+        ...(screenshotScope === "selection" && {
+          pixelWidth: input.pixelWidth ?? screenshot?.width,
+          pixelHeight: input.pixelHeight ?? screenshot?.height,
+          padding: input.padding,
+        }),
+      },
       ...summarize(scene),
       comments: threads(this.comments.list(scene.id)),
       pngSha256,
+      screenshotScope,
       screenshotUrl: pngSha256 ? this.publicUrl(`api/assets/${pngSha256}`) : null,
     };
   }
 
   create(boardId: string, input: FeedbackInput) {
     return this.db.transaction(() => {
+      if (input.idempotencyKey !== undefined) {
+        const receipt = this.db
+          .query<FeedbackDelivery, [string, string]>(`
+            SELECT ${fields} FROM feedback_deliveries WHERE board_id = ? AND idempotency_key = ?
+          `)
+          .get(boardId, input.idempotencyKey);
+        if (receipt) return { receipt };
+      }
       const board = this.boards.getBoard(boardId);
       const scene = this.boards.read(board);
       if (input.expectedRevision !== undefined && input.expectedRevision !== scene.revision) {
         throw new HttpError(409, "Board revision has changed", { currentRevision: scene.revision });
       }
       const target = this.target(input.targetId ?? board.feedbackTargetId);
-      if (input.pngSha256) this.assets.screenshot(input.pngSha256);
       const id = crypto.randomUUID();
       const envelope = this.envelope(scene, input, id);
       this.db.run(
         `INSERT INTO feedback_deliveries (
-        id, board_id, target_id, status, attempts, envelope_json, screenshot_sha256, created_at, updated_at
-      ) VALUES (?, ?, ?, 'pending', 1, ?, ?, ?, ?)`,
+        id, board_id, target_id, status, attempts, envelope_json, screenshot_sha256,
+        created_at, updated_at, idempotency_key
+      ) VALUES (?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?)`,
         [
           id,
           boardId,
@@ -199,15 +274,17 @@ export class Feedback {
           envelope.pngSha256,
           envelope.createdAt,
           envelope.createdAt,
+          input.idempotencyKey ?? null,
         ],
       );
-      return this.get(boardId, id);
+      return { stored: this.get(boardId, id) };
     })();
   }
 
   retry(board: string, id: string) {
     return this.db.transaction(() => {
       const delivery = this.get(board, id);
+      if (delivery.envelopeJson === "") throw new HttpError(404, "Feedback delivery not found");
       if (delivery.status !== "failed")
         throw new HttpError(409, "Only failed deliveries can be retried");
       const { secret } = this.target(delivery.targetId);

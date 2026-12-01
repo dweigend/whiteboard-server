@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { boardMetadata, commentEvents, feedbackTargetsJson, httpUrl } from "./app";
-import { counter, id, sha256 } from "./primitives";
+import { LAYOUT_DIAGNOSTIC_LIMIT, layoutDiagnostic } from "./layout";
+import { counter, elementType, id, sha256 } from "./primitives";
 
 export * from "./app";
-export { counter, id, sha256 } from "./primitives";
+export * from "./layout";
+export { counter, elementType, id, sha256 } from "./primitives";
 
 export const ASSET_LIMIT = 15 * 1024 * 1024;
 export const REST_LIMIT = 16 * 1024 * 1024;
@@ -33,20 +35,7 @@ function hasUnsupportedData(value: unknown): boolean {
 const storedLiveElement = z
   .object({
     id,
-    type: z.enum([
-      "rectangle",
-      "diamond",
-      "ellipse",
-      "text",
-      "line",
-      "arrow",
-      "freedraw",
-      "image",
-      "frame",
-      "magicframe",
-      "embeddable",
-      "iframe",
-    ]),
+    type: elementType,
     version: counter,
     versionNonce: nonce,
     isDeleted: z.literal(false),
@@ -225,6 +214,13 @@ export function layerIdOf(element: LiveElement): string {
   return id.safeParse(layer).data ?? "default";
 }
 
+export function originOf(element: LiveElement): string | undefined {
+  const whiteboard = element.customData?.whiteboard;
+  return typeof whiteboard === "object" && whiteboard !== null && "origin" in whiteboard
+    ? id.safeParse(whiteboard.origin).data
+    : undefined;
+}
+
 export type Tombstone = z.infer<typeof tombstone>;
 
 const checkUnique = (elements: { id: string }[]) =>
@@ -237,16 +233,24 @@ export const browserBatch = z.object({
   elements: z.array(element).min(1).refine(checkUnique, "Duplicate element ID"),
 });
 
-const geometry = {
-  id,
-  expectedVersion: counter.optional(),
-  x: z.number().finite().default(0),
-  y: z.number().finite().default(0),
-  width: z.number().finite().nonnegative().optional(),
-  height: z.number().finite().nonnegative().optional(),
+const position = z.number().finite();
+const dimension = position.nonnegative();
+const updateGeometry = {
+  x: position.optional(),
+  y: position.optional(),
+  width: dimension.optional(),
+  height: dimension.optional(),
   frameId: id.nullable().optional(),
+  origin: id.optional(),
 };
-const operation = z.discriminatedUnion("type", [
+const operationIdentity = { id, expectedVersion: counter.optional() };
+const geometry = {
+  ...operationIdentity,
+  ...updateGeometry,
+  x: position.default(0),
+  y: position.default(0),
+};
+export const agentOperation = z.discriminatedUnion("type", [
   z.object({
     ...geometry,
     type: z.literal("box"),
@@ -268,39 +272,67 @@ const operation = z.discriminatedUnion("type", [
   }),
   z.object({ ...geometry, type: z.literal("frame"), name: z.string().nullable().optional() }),
   z.object({ ...geometry, type: z.literal("image"), fileId: sha256 }),
-  z.object({ type: z.literal("raw"), id, expectedVersion: counter.optional(), element }),
-  z.object({ type: z.literal("delete"), id, expectedVersion: counter.optional() }),
+  z
+    .object({
+      ...operationIdentity,
+      ...updateGeometry,
+      type: z.literal("update"),
+      expectedTextVersion: counter.optional(),
+      text: z.string().optional(),
+      name: z.string().nullable().optional(),
+      strokeColor: z.string().optional(),
+      backgroundColor: z.string().optional(),
+      fillStyle: z.string().optional(),
+      opacity: position.min(0).max(100).optional(),
+      locked: z.boolean().optional(),
+    })
+    .strict(),
+  z.object({ type: z.literal("raw"), ...operationIdentity, element }),
+  z.object({ type: z.literal("delete"), ...operationIdentity }),
 ]);
 
-export const agentBatch = z
+export const agentBatchInput = z
   .object({
     idempotencyKey: id,
     baseRevision: counter.optional(),
-    operations: z.array(operation).default([]),
-    elements: z.array(element).refine(checkUnique, "Duplicate element ID").default([]),
-    expectedVersions: z.record(id, counter).default({}),
+    operations: z.array(agentOperation).min(1).refine(checkUnique, "Duplicate operation ID"),
   })
-  .superRefine((batch, ctx) => {
-    const entries = [...batch.elements, ...batch.operations];
-    if (!entries.length || !checkUnique(entries)) {
-      ctx.addIssue({ code: "custom", message: "Provide changes with distinct IDs" });
-    }
-    if (
-      batch.baseRevision === undefined &&
-      (batch.elements.some((entry) => !Object.hasOwn(batch.expectedVersions, entry.id)) ||
-        batch.operations.some((op) => op.expectedVersion === undefined))
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Provide baseRevision or expected versions (0 for new IDs)",
-      });
-    }
-    for (const op of batch.operations) {
-      if (op.type === "raw" && op.id !== op.element.id) {
-        ctx.addIssue({ code: "custom", message: "Raw operation IDs must match" });
+  .strict();
+
+export const agentBatch = agentBatchInput.superRefine(validateAgentBatch);
+
+export function validateAgentBatch(batch: z.output<typeof agentBatchInput>, ctx: z.RefinementCtx) {
+  if (
+    batch.baseRevision === undefined &&
+    batch.operations.some((op) => op.expectedVersion === undefined)
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message: "Provide baseRevision or expected versions (0 for new IDs)",
+    });
+  }
+  for (const [index, op] of batch.operations.entries()) {
+    if (op.type === "update") {
+      const {
+        id: _id,
+        type: _type,
+        expectedVersion: _version,
+        expectedTextVersion: _textVersion,
+        ...patch
+      } = op;
+      if (!Object.values(patch).some((value) => value !== undefined)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["operations", index],
+          message: "Update requires at least one change",
+        });
       }
     }
-  });
+    if (op.type === "raw" && op.id !== op.element.id) {
+      ctx.addIssue({ code: "custom", message: "Raw operation IDs must match" });
+    }
+  }
+}
 
 export const restoreBatch = z.object({ expectedRevision: counter, idempotencyKey: id });
 export const sessionRequest = z.object({ token: z.string().min(1).max(4096) });
@@ -341,6 +373,13 @@ export const scene = boardMetadata
     elements: z.array(normalizedStoredElement),
     tombstones: z.array(tombstone),
   });
+export const boardElementsPage = z.object({
+  revision: counter,
+  total: counter,
+  nextCursor: counter.nullable(),
+  elements: z.array(normalizedStoredElement),
+});
+export type BoardElementsPage = z.infer<typeof boardElementsPage>;
 export const ack = z.object({
   type: z.literal("ack"),
   batchId: id,
@@ -349,6 +388,10 @@ export const ack = z.object({
   canonicalElements: z.array(z.union([tombstone, normalizedStoredElement])),
   replayed: z.literal(true).optional(),
 });
+export const agentBatchResult = ack.extend({
+  diagnostics: z.array(layoutDiagnostic).max(LAYOUT_DIAGNOSTIC_LIMIT),
+});
+export type AgentBatchResult = z.infer<typeof agentBatchResult>;
 export const serverEvent = z.discriminatedUnion("type", [
   ack,
   z.object({

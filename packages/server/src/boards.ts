@@ -2,30 +2,50 @@ import type { Database } from "bun:sqlite";
 import {
   type Ack,
   type AgentBatch,
+  type AgentBatchResult,
   type BoardComment,
+  type BoardElementsPage,
   type BoardMetadata,
+  type BoardSummary,
   type BrowserBatch,
   type Element,
+  LAYOUT_DIAGNOSTIC_LIMIT,
+  type LayoutDiagnostic,
   type LiveElement,
   type Scene,
   type Tombstone,
   brokenReferences,
+  contentBounds,
+  diagnoseLayout,
+  elementBounds,
   normalizeStoredElement,
   repairReferences,
   winsLww,
 } from "@whiteboard/shared";
-import type { createBoard, listBoardsQuery, patchBoard } from "@whiteboard/shared";
+import type {
+  createBoard,
+  listBoardElementsQuery,
+  listBoardsQuery,
+  patchBoard,
+} from "@whiteboard/shared";
 import { generateKeyBetween } from "fractional-indexing";
 import type { z } from "zod";
 import type { Comments } from "./comments";
-import { compile, nextVersion } from "./dsl";
-import { HttpError } from "./errors";
+import { browserReceiptLimit } from "./database";
+import { compile, isTextContainer, nextVersion } from "./dsl";
+import { BoardConflict, HttpError } from "./errors";
 import { rootProjectId } from "./projects";
 
 const fields = `id, name, slug, revision, project_id AS projectId, description,
   feedback_target_id AS feedbackTargetId, archived_at AS archivedAt,
   created_at AS createdAt, updated_at AS updatedAt`;
-type Commit = { ack: Ack; delta: Element[]; changed: boolean; updatedComments: BoardComment[] };
+type Commit = {
+  ack: Ack & Partial<Pick<AgentBatchResult, "diagnostics">>;
+  delta: Element[];
+  changed: boolean;
+  updatedComments: BoardComment[];
+};
+type CommandPayload = AgentBatch | BrowserBatch | { snapshot: string; expectedRevision: number };
 
 function assetOf(el?: Element) {
   return el && !el.isDeleted && el.type === "image" ? el.fileId : null;
@@ -39,6 +59,24 @@ function digest(value: unknown) {
     );
   });
   return new Bun.CryptoHasher("sha256").update(serialized).digest("hex");
+}
+
+function matchesLegacyAgentDigest(batch: AgentBatch, stored: string) {
+  // Before the unified schema, parsing inserted these two keys into the digest.
+  if (digest({ ...batch, elements: [], expectedVersions: {} }) === stored) return true;
+  if (!batch.operations.every((op) => op.type === "raw")) return false;
+  return (
+    digest({
+      ...batch,
+      operations: [],
+      elements: batch.operations.map((op) => op.element),
+      expectedVersions: Object.fromEntries(
+        batch.operations.flatMap(({ id, expectedVersion }) =>
+          expectedVersion === undefined ? [] : [[id, expectedVersion]],
+        ),
+      ),
+    }) === stored
+  );
 }
 
 class SceneCache {
@@ -194,13 +232,94 @@ export class Boards {
     return board;
   }
 
-  read(board: BoardMetadata): Scene {
-    const elements = this.db
+  private liveElements(board: string) {
+    return this.db
       .query<{ payload: string }, [string]>(
         "SELECT payload FROM board_elements WHERE board_id = ? ORDER BY json_extract(payload, '$.index'), id",
       )
-      .all(board.id)
+      .all(board)
       .map(({ payload }) => normalizeStoredElement(JSON.parse(payload) as LiveElement));
+  }
+
+  summary(boardId: string): BoardSummary {
+    const { name, revision } = this.getBoard(boardId);
+    const elements = this.liveElements(boardId);
+    const countsByType: BoardSummary["countsByType"] = {};
+    const children = new Map<string, number>();
+    const frames: BoardSummary["frames"] = [];
+    const textItems: BoardSummary["textItems"] = [];
+    for (const el of elements) {
+      countsByType[el.type] = (countsByType[el.type] ?? 0) + 1;
+      if (el.frameId) children.set(el.frameId, (children.get(el.frameId) ?? 0) + 1);
+      if (el.type === "frame" || el.type === "magicframe") {
+        frames.push({
+          id: el.id,
+          name: typeof el.name === "string" ? el.name : null,
+          bounds: elementBounds(el),
+          childCount: 0,
+        });
+      }
+      if (el.type === "text" && typeof el.text === "string" && textItems.length < 100) {
+        const preview = el.text.slice(0, 159).replace(/[\uD800-\uDBFF]$/, "");
+        textItems.push({
+          id: el.id,
+          text: el.text.length <= 160 ? el.text : `${preview}…`,
+          containerId: el.containerId ?? null,
+        });
+      }
+    }
+    for (const frame of frames) frame.childCount = children.get(frame.id) ?? 0;
+    const commentCounts = this.db
+      .query<BoardSummary["commentCounts"], [string]>(`
+        SELECT count(*) FILTER (WHERE resolved = 0) AS open,
+          count(*) FILTER (WHERE resolved = 1) AS resolved
+        FROM board_comments WHERE board_id = ?
+      `)
+      .get(boardId);
+    return {
+      boardId,
+      name,
+      revision,
+      elementCount: elements.length,
+      countsByType,
+      frames,
+      textItems,
+      arrowCount: countsByType.arrow ?? 0,
+      commentCounts: commentCounts ?? { open: 0, resolved: 0 },
+      bounds: contentBounds(elements),
+    };
+  }
+
+  elements(board: string, query: z.output<typeof listBoardElementsQuery>): BoardElementsPage {
+    const { revision } = this.getBoard(board);
+    const filter = `FROM board_elements WHERE board_id = $board
+      AND ($type IS NULL OR json_extract(payload, '$.type') = $type)
+      AND ($frameId IS NULL OR json_extract(payload, '$.frameId') = $frameId)
+      AND ($origin IS NULL OR json_extract(payload, '$.customData.whiteboard.origin') = $origin)
+      AND ($ids IS NULL OR id IN (SELECT value FROM json_each($ids)))`;
+    const params = {
+      $board: board,
+      $type: query.type ?? null,
+      $frameId: query.frameId ?? null,
+      $origin: query.origin ?? null,
+      $ids: query.ids ? JSON.stringify(query.ids) : null,
+    };
+    const total =
+      this.db
+        .query<{ total: number }, [typeof params]>(`SELECT count(*) AS total ${filter}`)
+        .get(params)?.total ?? 0;
+    const elements = this.db
+      .query<{ payload: string }, [typeof params & { $limit: number; $cursor: number }]>(
+        `SELECT payload ${filter} ORDER BY id LIMIT $limit OFFSET $cursor`,
+      )
+      .all({ ...params, $limit: query.limit, $cursor: query.cursor })
+      .map(({ payload }) => normalizeStoredElement(JSON.parse(payload) as LiveElement));
+    const offset = query.cursor + elements.length;
+    return { revision, total, nextCursor: offset < total ? offset : null, elements };
+  }
+
+  read(board: BoardMetadata): Scene {
+    const elements = this.liveElements(board.id);
     const tombstones = this.db
       .query<Omit<Tombstone, "isDeleted">, [string]>(
         "SELECT id, version, versionNonce, deletedAt, deleted_revision AS deletedRevision FROM board_tombstones WHERE board_id = ? ORDER BY id",
@@ -235,11 +354,11 @@ export class Boards {
       .all(id);
   }
 
-  private conflict(scene: Scene, message: string): never {
-    throw new HttpError(409, message, {
-      currentRevision: scene.revision,
-      currentElements: [...scene.elements, ...scene.tombstones],
-    });
+  private conflict(scene: Scene, message: string, ids: readonly string[] = []): never {
+    const currentElements = [...scene.elements, ...scene.tombstones];
+    const versions = new Map(currentElements.map(({ id, version }) => [id, version]));
+    const conflicts = [...new Set(ids)].map((id) => ({ id, version: versions.get(id) ?? 0 }));
+    throw new BoardConflict(message, scene.revision, currentElements, conflicts);
   }
 
   private saveSnapshot(scene: Scene) {
@@ -325,10 +444,11 @@ export class Boards {
     board: string,
     channel: string,
     commandId: string,
-    payload: unknown,
+    payload: CommandPayload,
     changes: (scene: Scene, current: ReadonlyMap<string, Element>) => Element[],
     browserBase?: number,
   ): Commit {
+    const agent = "operations" in payload ? payload : undefined;
     const key = digest(payload);
     const result = this.db.transaction(() => {
       const stored = this.db
@@ -339,9 +459,17 @@ export class Boards {
       const scene = this.read(this.getBoard(board));
       const current = new Map([...scene.elements, ...scene.tombstones].map((el) => [el.id, el]));
       if (stored) {
-        if (stored.digest !== key)
-          this.conflict(scene, "Command ID was reused with a different payload");
-        const receipt = JSON.parse(stored.response) as { accepted: string[]; relevant: string[] };
+        if (stored.digest !== key && !(agent && matchesLegacyAgentDigest(agent, stored.digest)))
+          this.conflict(
+            scene,
+            "Command ID was reused with a different payload",
+            agent?.operations.map(({ id }) => id),
+          );
+        const receipt = JSON.parse(stored.response) as {
+          accepted: string[];
+          relevant: string[];
+          repairedBindings?: LayoutDiagnostic[];
+        };
         const canonicalElements = receipt.relevant.flatMap((id) => {
           const el = current.get(id);
           return el ? [el] : [];
@@ -354,6 +482,14 @@ export class Boards {
             accepted: receipt.accepted,
             replayed: true,
             canonicalElements,
+            ...(agent
+              ? {
+                  diagnostics: [
+                    ...(receipt.repairedBindings ?? []),
+                    ...diagnoseLayout(scene.elements, new Set(receipt.relevant)),
+                  ].slice(0, LAYOUT_DIAGNOSTIC_LIMIT),
+                }
+              : {}),
           },
           delta: [],
           changed: false,
@@ -375,13 +511,14 @@ export class Boards {
             !el.isDeleted &&
             (el.version <= previous.version || browserBase < (previous.deletedRevision ?? 0)))
         ) {
-          if (channel !== "browser") this.conflict(scene, "Raw element version does not advance");
+          if (channel !== "browser")
+            this.conflict(scene, "Raw element version does not advance", [el.id]);
           continue;
         }
         if (el.isDeleted) {
           el = {
             ...el,
-            deletedAt: Date.now(),
+            deletedAt: previous?.isDeleted ? (previous.deletedAt ?? Date.now()) : Date.now(),
             deletedRevision: previous?.isDeleted
               ? (previous.deletedRevision ?? scene.revision)
               : scene.revision + 1,
@@ -413,30 +550,63 @@ export class Boards {
           if (labels.has(el.containerId)) throw new HttpError(400, "Container already has a label");
           labels.add(el.containerId);
         }
+        const semanticUpdates = new Map(
+          agent?.operations.flatMap((op) => (op.type === "update" ? [[op.id, op] as const] : [])),
+        );
         for (const el of updated.values()) {
+          if (el.isDeleted) continue;
+          const patch = semanticUpdates.get(el.id);
+          const broken = brokenReferences(el, live);
+          if (patch) {
+            // Inherited links can be cleared by reconciliation after a deletion in the same batch.
+            if (patch.frameId !== undefined && broken.includes("frameId")) {
+              throw new HttpError(400, "Invalid element reference");
+            }
+            continue;
+          }
           if (
-            !el.isDeleted &&
-            (brokenReferences(el, live).length ||
-              el.boundElements?.some(({ id, type }) => {
-                const child = live.get(id);
-                if (child?.type !== type) return true;
-                return type === "text"
-                  ? child.containerId !== el.id
-                  : child.startBinding?.elementId !== el.id &&
-                      child.endBinding?.elementId !== el.id;
-              }))
+            broken.length ||
+            el.boundElements?.some(({ id, type }) => {
+              const child = live.get(id);
+              if (child?.type !== type) return true;
+              return type === "text"
+                ? child.containerId !== el.id
+                : child.startBinding?.elementId !== el.id && child.endBinding?.elementId !== el.id;
+            })
           ) {
             throw new HttpError(400, "Invalid element reference");
           }
         }
       }
+      const repairedBindings: LayoutDiagnostic[] = [];
       for (const repaired of repairReferences(live)) {
-        updated.set(repaired.id, {
+        if (
+          agent &&
+          repaired.type === "arrow" &&
+          repairedBindings.length < LAYOUT_DIAGNOSTIC_LIMIT
+        ) {
+          const previous = live.get(repaired.id);
+          for (const [endpoint, field] of [
+            ["start", "startBinding"],
+            ["end", "endBinding"],
+          ] as const) {
+            if (previous?.[field] && repaired[field] === null) {
+              repairedBindings.push({
+                type: "broken_arrow_reference",
+                elementId: repaired.id,
+                endpoint,
+              });
+            }
+          }
+        }
+        const canonical = {
           ...repaired,
           version: nextVersion(repaired.version),
           versionNonce: 0,
           updated: Date.now(),
-        });
+        };
+        updated.set(repaired.id, canonical);
+        live.set(repaired.id, canonical);
       }
 
       if (channel === "agent") this.saveSnapshot(scene);
@@ -465,12 +635,20 @@ export class Boards {
         const el = updated.get(id) ?? current.get(id);
         return el ? [el] : [];
       });
-      const ack: Ack = {
+      const ack: Commit["ack"] = {
         type: "ack",
         batchId: commandId,
         revision,
         accepted,
         canonicalElements,
+        ...(agent
+          ? {
+              diagnostics: [
+                ...repairedBindings,
+                ...diagnoseLayout([...live.values()], new Set(updated.keys())),
+              ].slice(0, LAYOUT_DIAGNOSTIC_LIMIT),
+            }
+          : {}),
         ...(revision === scene.revision ? { replayed: true } : {}),
       };
       this.db.run("INSERT INTO board_commands VALUES (?, ?, ?, ?, ?)", [
@@ -478,8 +656,24 @@ export class Boards {
         channel,
         commandId,
         key,
-        JSON.stringify({ accepted, relevant: [...relevant] }),
+        JSON.stringify({
+          accepted,
+          relevant: [...relevant],
+          ...(repairedBindings.length > 0 && {
+            repairedBindings: repairedBindings.slice(0, LAYOUT_DIAGNOSTIC_LIMIT),
+          }),
+        }),
       ]);
+      // Agent and restore idempotency keys are retained for the lifetime of the board.
+      if (channel === "browser") {
+        this.db.run(
+          `DELETE FROM board_commands WHERE rowid IN (
+            SELECT rowid FROM board_commands WHERE board_id = ? AND channel = 'browser'
+            ORDER BY rowid DESC LIMIT -1 OFFSET ?
+          )`,
+          [board, browserReceiptLimit],
+        );
+      }
       return {
         ack,
         delta: [...updated.values()],
@@ -508,19 +702,56 @@ export class Boards {
 
   agent(board: string, batch: AgentBatch) {
     return this.commit(board, "agent", batch.idempotencyKey, batch, (scene, current) => {
-      if (batch.baseRevision !== undefined && batch.baseRevision !== scene.revision) {
-        this.conflict(scene, "Base revision changed");
+      const labels = new Map<string, LiveElement>();
+      for (const el of scene.elements) {
+        if (el.type === "text" && el.containerId) labels.set(el.containerId, el);
       }
-      const expected = [
-        ...Object.entries(batch.expectedVersions),
-        ...batch.operations.map((op) => [op.id, op.expectedVersion] as const),
-      ];
-      for (const [id, version] of expected) {
-        if (version !== undefined && version !== (current.get(id)?.version ?? 0)) {
-          this.conflict(scene, "Element version changed");
+      const mismatches = new Set<string>();
+      let missingUpdate = false;
+      let missingTextVersion = false;
+      for (const op of batch.operations) {
+        const { id, expectedVersion } = op;
+        const prior = current.get(id);
+        if (
+          expectedVersion !== undefined &&
+          (prior || op.type !== "update") &&
+          expectedVersion !== (prior?.version ?? 0)
+        ) {
+          mismatches.add(id);
+        }
+        if (op.type !== "update") continue;
+        if (!prior || prior.isDeleted) {
+          missingUpdate = true;
+          continue;
+        }
+        if (op.text === undefined || !isTextContainer(prior)) continue;
+        const label = labels.get(id);
+        if (!label) continue;
+        if (op.expectedTextVersion === undefined) {
+          missingTextVersion ||= batch.baseRevision === undefined;
+        } else if (op.expectedTextVersion !== label.version) {
+          mismatches.add(label.id);
         }
       }
-      return compile(batch, current);
+      if (mismatches.size) this.conflict(scene, "Element version changed", [...mismatches].sort());
+      const operationIds = batch.operations.map(({ id }) => id);
+      if (batch.baseRevision !== undefined && batch.baseRevision !== scene.revision) {
+        this.conflict(scene, "Base revision changed", operationIds);
+      }
+      if (missingUpdate) throw new HttpError(404, "Live element not found");
+      if (missingTextVersion)
+        throw new HttpError(
+          400,
+          "Provide baseRevision or expectedTextVersion for bound label text",
+        );
+      try {
+        return compile(batch, current);
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 409) {
+          this.conflict(scene, error.message, operationIds);
+        }
+        throw error;
+      }
     });
   }
 

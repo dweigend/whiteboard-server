@@ -10,6 +10,7 @@
     "@whiteboard/shared": "workspace:*",
     "hono": "4.12.29",
     "zod": "3.25.76",
+    "zod-openapi": "4.2.4",
     "fractional-indexing": "3.2.0"
   }
 }

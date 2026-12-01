@@ -4,6 +4,9 @@ import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { type CommentAnchor, FEEDBACK_PNG_LIMIT } from "@whiteboard/shared";
 import type { Thread } from "./comments";
 
+/** Space around a screenshot, in board units. */
+export const SCREENSHOT_PADDING = 24;
+
 type Elements = readonly NonDeletedExcalidrawElement[];
 
 const typeNames: Partial<Record<NonDeletedExcalidrawElement["type"], string>> = {
@@ -99,6 +102,12 @@ async function imagesLoaded(api: ExcalidrawImperativeAPI, elements: Elements) {
   }
 }
 
+/** Reads the size from the header, which every PNG starts with. */
+export async function pngSize(image: Blob) {
+  const header = new DataView(await image.slice(16, 24).arrayBuffer());
+  return { pixelWidth: header.getUint32(0), pixelHeight: header.getUint32(4) };
+}
+
 /** Renders the board, or only the selected elements with their labels and frame contents. */
 export async function screenshot(api: ExcalidrawImperativeAPI, selection?: readonly string[]) {
   const ids = selection && new Set(selection);
@@ -119,7 +128,7 @@ export async function screenshot(api: ExcalidrawImperativeAPI, selection?: reado
       elements,
       files: api.getFiles(),
       appState: { exportBackground: true, viewBackgroundColor },
-      exportPadding: 24,
+      exportPadding: SCREENSHOT_PADDING,
       mimeType: "image/png",
       getDimensions(width: number, height: number) {
         const scale = Math.min(2, limit / Math.max(width, height));

@@ -1,0 +1,9 @@
+{
+  "name": "@whiteboard/cli",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": { "whiteboard": "./src/bin.ts" },
+  "dependencies": { "@whiteboard/shared": "workspace:*" }
+}

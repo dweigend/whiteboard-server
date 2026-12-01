@@ -29,13 +29,87 @@ function textElement(base: LiveElement, text: string, containerId?: string | nul
   };
 }
 
+function withOrigin(customData: LiveElement["customData"], origin: string) {
+  const whiteboard = customData?.whiteboard;
+  if (
+    whiteboard !== undefined &&
+    (typeof whiteboard !== "object" || whiteboard === null || Array.isArray(whiteboard))
+  ) {
+    throw new HttpError(400, "Origin requires object-valued customData.whiteboard");
+  }
+  return { ...customData, whiteboard: { ...whiteboard, origin } };
+}
+
+export function isTextContainer(element: LiveElement) {
+  return ["rectangle", "ellipse", "diamond"].includes(element.type);
+}
+
+type ContainerUpdate = {
+  container: LiveElement;
+  text?: string;
+};
+
+function updateLabel(label: LiveElement, { container, text }: ContainerUpdate): LiveElement {
+  const height =
+    text === undefined
+      ? (label.height ?? 0)
+      : text.split("\n").length * Number(label.fontSize) * Number(label.lineHeight);
+  return {
+    ...label,
+    ...(text === undefined ? {} : { text, originalText: text, height }),
+    x: (container.x ?? 0) + ((container.width ?? 0) - (label.width ?? 0)) / 2,
+    y: (container.y ?? 0) + ((container.height ?? 0) - height) / 2,
+  };
+}
+
 export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>): Element[] {
-  const output = [...batch.elements];
-  const reserved = new Set([...batch.elements, ...batch.operations].map(({ id }) => id));
+  const output: Element[] = [];
+  const containerUpdates: ContainerUpdate[] = [];
+  const reserved = new Set(batch.operations.map(({ id }) => id));
   for (const op of batch.operations) {
     const old = current.get(op.id);
     if (op.type === "raw") {
       output.push(op.element);
+      continue;
+    }
+    if (op.type === "update") {
+      if (!old || old.isDeleted) throw new HttpError(404, "Live element not found");
+      const {
+        id: _id,
+        type: _type,
+        expectedVersion: _expectedVersion,
+        expectedTextVersion: _expectedTextVersion,
+        origin,
+        text,
+        ...fields
+      } = op;
+      if (
+        ["arrow", "line", "freedraw"].includes(old.type) &&
+        (fields.width !== undefined || fields.height !== undefined)
+      ) {
+        throw new HttpError(400, "Cannot resize a linear element with update");
+      }
+      if (fields.name !== undefined && old.type !== "frame" && old.type !== "magicframe") {
+        throw new HttpError(400, "Only frames can be named");
+      }
+      const container = isTextContainer(old);
+      if (text !== undefined && !container && old.type !== "text") {
+        throw new HttpError(400, "Text requires a text element or a container with a bound label");
+      }
+      const updated = {
+        ...old,
+        ...fields,
+        ...(old.type === "text" && text !== undefined ? { text, originalText: text } : {}),
+        ...(origin === undefined ? {} : { customData: withOrigin(old.customData, origin) }),
+        version: nextVersion(old.version),
+      };
+      output.push(updated);
+      if (
+        container &&
+        [text, fields.x, fields.y, fields.width, fields.height].some((value) => value !== undefined)
+      ) {
+        containerUpdates.push({ container: updated, text });
+      }
       continue;
     }
     if (op.type !== "delete" && old && !old.isDeleted) {
@@ -58,7 +132,12 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
       width: op.width,
       height: op.height,
       index: null,
-      customData: { whiteboard: { layerId: "default" } },
+      customData: {
+        whiteboard: {
+          layerId: "default",
+          ...(op.origin === undefined ? {} : { origin: op.origin }),
+        },
+      },
       seed: 1,
       angle: 0,
       strokeColor: "#1e1e1e",
@@ -159,6 +238,27 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
           scale: [1, 1],
           crop: null,
         });
+    }
+  }
+  if (containerUpdates.length) {
+    // Resolve against the batch result so explicit edits to a label and its container compose.
+    const positions = new Map(output.map((el, index) => [el.id, index]));
+    const labels = new Map<string, LiveElement>();
+    const projected = new Map(current);
+    for (const el of output) projected.set(el.id, el);
+    for (const el of projected.values()) {
+      if (!el.isDeleted && el.type === "text" && el.containerId) labels.set(el.containerId, el);
+    }
+    for (const update of containerUpdates) {
+      const label = labels.get(update.container.id);
+      if (!label) {
+        if (update.text !== undefined) throw new HttpError(400, "Container has no bound label");
+        continue;
+      }
+      const updated = updateLabel(label, update);
+      const position = positions.get(label.id);
+      if (position === undefined) output.push({ ...updated, version: nextVersion(label.version) });
+      else output[position] = updated;
     }
   }
   return output.map((entry) => element.parse(entry));
