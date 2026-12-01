@@ -1,0 +1,14 @@
+services:
+  whiteboard:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      WHITEBOARD_API_TOKEN: ${WHITEBOARD_API_TOKEN:?Set WHITEBOARD_API_TOKEN}
+    volumes:
+      - whiteboard-data:/data
+volumes:
+  whiteboard-data:

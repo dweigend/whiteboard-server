@@ -9,6 +9,7 @@
     "format": "biome format --write .",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
+    "verify:browser": "bun run scripts/browser-sync.ts",
     "check:hygiene": "bun run scripts/check-hygiene.ts",
     "check:licenses": "bun run scripts/check-licenses.ts",
     "verify": "bun run check:hygiene && bun run check:licenses && bun run lint && bun run typecheck && bun run test"
@@ -16,6 +17,10 @@
   "devDependencies": {
     "@biomejs/biome": "1.9.4",
     "@types/bun": "1.2.15",
+    "playwright": "1.64.1",
     "typescript": "5.8.3"
+  },
+  "overrides": {
+    "delaunator": "4.0.1"
   }
 }

@@ -1,0 +1,368 @@
+import { join } from "node:path";
+import {
+  BROADCAST_LIMIT,
+  WS_LIMIT,
+  agentBatch,
+  browserBatch,
+  counter,
+  createBoard,
+  id,
+  restoreBatch,
+  sessionRequest,
+  sha256,
+} from "@whiteboard/shared";
+import type { ServerWebSocket } from "bun";
+import { Hono } from "hono";
+import { ZodError, type ZodType } from "zod";
+import { Assets } from "./assets";
+import { createAuth } from "./auth";
+import { Boards } from "./boards";
+import { openDatabase } from "./database";
+import { HttpError } from "./errors";
+import { contentLength, withJson } from "./http-body";
+import { CommandQueue } from "./queue";
+
+type SocketData = {
+  board: string;
+  revision?: number;
+  bufferedFrames: number;
+  expiresAt?: number;
+  expiryTimer?: ReturnType<typeof setTimeout>;
+};
+type Socket = ServerWebSocket<SocketData>;
+type Bindings = { peer?: string };
+
+const bufferedLimit = 4 * 1024 * 1024;
+const csp =
+  "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const svgCsp = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+function parse<S extends ZodType>(schema: S, body: unknown): S["_output"] {
+  return schema.parse(body);
+}
+
+function asError(error: unknown) {
+  if (error instanceof HttpError)
+    return { status: error.status, error: error.message, ...error.details };
+  if (error instanceof ZodError) {
+    return { status: 400 as const, error: "Invalid request", issues: error.issues };
+  }
+  console.error(error);
+  return { status: 500 as const, error: "Internal server error" };
+}
+
+function sessionExpired(ws: Socket) {
+  if (ws.data.expiresAt === undefined || Date.now() < ws.data.expiresAt) return false;
+  if (ws.readyState === 1) ws.close(4401, "Session expired");
+  return true;
+}
+
+function scheduleExpiry(ws: Socket) {
+  const { expiresAt } = ws.data;
+  if (expiresAt === undefined || ws.readyState !== 1 || sessionExpired(ws)) return;
+  ws.data.expiryTimer = setTimeout(
+    () => scheduleExpiry(ws),
+    Math.min(expiresAt - Date.now(), 2 ** 31 - 1),
+  );
+}
+
+function send(ws: Socket, text: string) {
+  if (ws.readyState !== 1 || sessionExpired(ws)) return;
+  const buffered = ws.getBufferedAmount();
+  if (!buffered) ws.data.bufferedFrames = 0;
+  if (buffered + Buffer.byteLength(text) > bufferedLimit || ws.data.bufferedFrames >= 64) {
+    ws.close(1013, "Reconnect for a snapshot");
+    return;
+  }
+  const sent = ws.sendText(text);
+  if (sent === -1) ws.data.bufferedFrames++;
+  if (sent === 0) ws.close(1013, "Reconnect for a snapshot");
+}
+
+export function startServer(env: Record<string, string | undefined> = process.env) {
+  const auth = createAuth(env);
+  const { config } = auth;
+  const db = openDatabase(config.DATA_DIR);
+  const boards = new Boards(db);
+  const assets = new Assets(db, config.DATA_DIR);
+  const queue = new CommandQueue();
+  const sockets = new Map<string, Set<Socket>>();
+  const app = new Hono<{ Bindings: Bindings }>();
+  const reserve = (bytes: number) => queue.reserve(bytes);
+
+  const syncMessage = (revision: number, batchId?: string) =>
+    JSON.stringify({ type: "sync_required", revision, batchId });
+
+  function apply(board: string, commit: () => ReturnType<Boards["browser"]>, sender?: Socket) {
+    return queue.run(board, () => {
+      const result = commit();
+      const { ack, delta, changed } = result;
+      if (sender) {
+        const response = JSON.stringify(ack);
+        send(
+          sender,
+          Buffer.byteLength(response) <= WS_LIMIT
+            ? response
+            : syncMessage(ack.revision, ack.batchId),
+        );
+      }
+      if (changed) {
+        let message = JSON.stringify({ type: "delta", revision: ack.revision, elements: delta });
+        if (Buffer.byteLength(message) > BROADCAST_LIMIT) message = syncMessage(ack.revision);
+        for (const ws of sockets.get(board) ?? []) {
+          if (ws !== sender) send(ws, message);
+        }
+      }
+      return ack;
+    });
+  }
+
+  app.onError((error, c) => {
+    const { status, ...payload } = asError(error);
+    return c.json(payload, status);
+  });
+  app.get("/healthz", (c) => c.json({ status: "ok" }));
+  app.use("*", async (c, next) => {
+    c.header("X-Content-Type-Options", "nosniff");
+    auth.checkHost(c.req.raw);
+    if (c.req.path.startsWith("/api/")) c.header("Cache-Control", "no-store");
+    await next();
+  });
+
+  app.post("/api/session", async (c) => {
+    const peer = c.env.peer;
+    auth.checkMutationOrigin(c.req.raw, peer, true);
+    const cookie = await withJson(
+      c.req.raw,
+      (body) => auth.session(c.req.raw, parse(sessionRequest, body).token, peer),
+      reserve,
+      8192,
+    );
+    return c.body(null, 204, { "Set-Cookie": cookie });
+  });
+
+  app.use("/api/*", async (c, next) => {
+    const req = c.req.raw;
+    const peer = c.env.peer;
+    const { identity } = auth.authenticate(req, peer);
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
+      auth.checkMutationOrigin(req, peer, identity === "browser");
+    }
+    await next();
+  });
+
+  app.post("/api/boards", async (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const { name, slug } = parse(createBoard, body);
+        return c.json(boards.create(name, slug), 201);
+      },
+      reserve,
+    ),
+  );
+  app.get("/api/boards/:id", (c) =>
+    c.body(boards.readJson(parse(id, c.req.param("id"))), 200, {
+      "Content-Type": "application/json",
+    }),
+  );
+  app.post("/api/boards/:id/sync", async (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const board = parse(id, c.req.param("id"));
+        const batch = parse(browserBatch, body);
+        return c.json(await apply(board, () => boards.browser(board, batch)));
+      },
+      reserve,
+    ),
+  );
+  app.post("/api/boards/:id/batches", async (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const board = parse(id, c.req.param("id"));
+        const batch = parse(agentBatch, body);
+        return c.json(await apply(board, () => boards.agent(board, batch)));
+      },
+      reserve,
+    ),
+  );
+  app.get("/api/boards/:id/snapshots", (c) =>
+    c.json(boards.snapshots(parse(id, c.req.param("id")))),
+  );
+  app.post("/api/boards/:id/snapshots/:snapshot/restore", async (c) =>
+    withJson(
+      c.req.raw,
+      async (body) => {
+        const board = parse(id, c.req.param("id"));
+        const snapshot = parse(id, c.req.param("snapshot"));
+        const { expectedRevision, idempotencyKey } = parse(restoreBatch, body);
+        return c.json(
+          await apply(board, () =>
+            boards.restore(board, snapshot, expectedRevision, idempotencyKey),
+          ),
+        );
+      },
+      reserve,
+    ),
+  );
+
+  app.post("/api/assets", async (c) =>
+    c.json(await assets.upload(c.req.raw.body, contentLength(c.req.raw)), 201),
+  );
+  app.get("/api/assets/:sha256", (c) => {
+    const { asset, file } = assets.get(parse(sha256, c.req.param("sha256")));
+    return new Response(file, {
+      headers: {
+        "Content-Type": asset.mime,
+        "Content-Length": String(asset.size),
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        ...(asset.mime === "image/svg+xml" ? { "Content-Security-Policy": svgCsp } : {}),
+      },
+    });
+  });
+
+  app.get("/favicon.ico", (c) => c.body(null, 204));
+  app.get("*", async (c) => {
+    const path = c.req.path;
+    const root = config.WEB_DIST ?? join(import.meta.dir, "../../web/dist");
+    let file: string;
+    if (path === "/" || /^\/boards\/[A-Za-z0-9_-]+\/?$/.test(path)) {
+      file = "index.html";
+    } else if (
+      /^\/(?:assets|fonts)\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(path)
+    ) {
+      file = path.slice(1);
+    } else {
+      return c.notFound();
+    }
+    const asset = Bun.file(join(root, file));
+    if (!(await asset.exists())) return c.notFound();
+    return new Response(asset, {
+      headers: {
+        "Content-Security-Policy": csp,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": file === "index.html" ? "no-cache" : "public, max-age=31536000, immutable",
+      },
+    });
+  });
+
+  let server: ReturnType<typeof Bun.serve>;
+  try {
+    server = Bun.serve<SocketData, Record<never, never>>({
+      hostname: config.HOST,
+      port: config.PORT,
+      maxRequestBodySize: 16 * 1024 * 1024,
+      fetch(req, server) {
+        const url = new URL(req.url);
+        const peer = server.requestIP(req)?.address;
+        const match = /^\/api\/boards\/([^/]+)\/ws$/.exec(url.pathname);
+        if (!match || req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+          return app.fetch(req, { peer });
+        }
+        try {
+          auth.checkHost(req);
+          const { expiresAt } = auth.authenticate(req, peer);
+          auth.checkOrigin(req, peer);
+          const board = parse(id, match[1]);
+          boards.getBoard(board);
+          const value = url.searchParams.get("revision");
+          const revision = value === null ? undefined : parse(counter, Number(value));
+          if (server.upgrade(req, { data: { board, revision, bufferedFrames: 0, expiresAt } }))
+            return;
+          throw new HttpError(400, "WebSocket upgrade failed");
+        } catch (error) {
+          const { status, ...json } = asError(error);
+          return Response.json(json, { status });
+        }
+      },
+      websocket: {
+        maxPayloadLength: WS_LIMIT,
+        backpressureLimit: bufferedLimit,
+        closeOnBackpressureLimit: true,
+        open(ws) {
+          const { board, revision } = ws.data;
+          const peers = sockets.get(board) ?? new Set();
+          peers.add(ws);
+          sockets.set(board, peers);
+          scheduleExpiry(ws);
+          const current = boards.getBoard(board).revision;
+          if (revision !== current) send(ws, syncMessage(current));
+        },
+        async message(ws, wire) {
+          if (sessionExpired(ws)) return;
+          let batchId: string | undefined;
+          let release: (() => void) | undefined;
+          try {
+            if (typeof wire !== "string") throw new HttpError(400, "Text frame required");
+            const bytes = Buffer.byteLength(wire);
+            if (bytes > WS_LIMIT) throw new HttpError(413, "WebSocket frame exceeds limit");
+            const raw: unknown = JSON.parse(wire);
+            release = reserve(bytes);
+            const batch = parse(browserBatch, raw);
+            batchId = batch.batchId;
+            await apply(
+              ws.data.board,
+              () => {
+                if (sessionExpired(ws)) throw new HttpError(401, "Session expired");
+                return boards.browser(ws.data.board, batch);
+              },
+              ws,
+            );
+          } catch (error) {
+            const response =
+              error instanceof SyntaxError
+                ? { status: 400, error: "Invalid JSON" }
+                : asError(error);
+            send(
+              ws,
+              JSON.stringify({
+                type: "error",
+                status: response.status,
+                error: response.error,
+                batchId,
+              }),
+            );
+          } finally {
+            release?.();
+          }
+        },
+        drain(ws) {
+          ws.data.bufferedFrames = 0;
+        },
+        close(ws) {
+          clearTimeout(ws.data.expiryTimer);
+          const peers = sockets.get(ws.data.board);
+          peers?.delete(ws);
+          if (!peers?.size) sockets.delete(ws.data.board);
+        },
+      },
+    });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+
+  const gc = setInterval(() => {
+    try {
+      assets.collect();
+    } catch (error) {
+      console.error(error);
+    }
+  }, 60_000);
+
+  return {
+    url: server.url,
+    assets,
+    async stop() {
+      clearInterval(gc);
+      for (const peers of sockets.values()) {
+        for (const ws of peers) ws.close(1001, "Server shutdown");
+      }
+      await server.stop(false);
+      db.close();
+    },
+  };
+}

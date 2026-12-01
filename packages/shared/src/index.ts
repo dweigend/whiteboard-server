@@ -1,0 +1,377 @@
+import { z } from "zod";
+
+export const ASSET_LIMIT = 15 * 1024 * 1024;
+export const REST_LIMIT = 16 * 1024 * 1024;
+export const WS_LIMIT = 2 * 1024 * 1024;
+export const BROADCAST_LIMIT = 1.5 * 1024 * 1024;
+
+export const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
+export const counter = z
+  .number()
+  .int()
+  .min(0)
+  .max(Number.MAX_SAFE_INTEGER - 1);
+const nonce = z.number().int().min(0).max(0xffffffff);
+const point = z.tuple([z.number().finite(), z.number().finite()]);
+const binding = z.object({ elementId: id }).passthrough();
+const relation = z.object({ id, type: z.enum(["arrow", "text"]) }).passthrough();
+
+function hasUnsupportedData(value: unknown): boolean {
+  const values: Array<[unknown, number]> = [[value, 0]];
+  while (values.length > 0) {
+    const entry = values.pop();
+    if (!entry) break;
+    const [next, depth] = entry;
+    if (depth > 64) return true;
+    if (typeof next === "string" && /data:[^,\s]{0,255};base64,/i.test(next)) return true;
+    if (typeof next === "object" && next !== null) {
+      for (const child of Object.values(next)) values.push([child, depth + 1]);
+    }
+  }
+  return false;
+}
+
+const storedLiveElement = z
+  .object({
+    id,
+    type: z.enum([
+      "rectangle",
+      "diamond",
+      "ellipse",
+      "text",
+      "line",
+      "arrow",
+      "freedraw",
+      "image",
+      "frame",
+      "magicframe",
+      "embeddable",
+      "iframe",
+    ]),
+    version: counter,
+    versionNonce: nonce,
+    isDeleted: z.literal(false),
+    index: z
+      .string()
+      .regex(/^[A-Za-z][0-9A-Za-z]+$/)
+      .max(256)
+      .refine((value) => {
+        const head = value.charCodeAt(0);
+        const length = head >= 97 ? head - 97 + 2 : 90 - head + 2;
+        return (
+          value !== `A${"0".repeat(26)}` &&
+          (value.length === length || (value.length > length && !value.endsWith("0")))
+        );
+      }, "Invalid fractional index")
+      .nullable()
+      .optional(),
+    x: z.number().finite().optional(),
+    y: z.number().finite().optional(),
+    width: z.number().finite().nonnegative().optional(),
+    height: z.number().finite().nonnegative().optional(),
+    points: z.array(point).optional(),
+    customData: z.record(z.unknown()).optional(),
+    boundElements: z.array(relation).nullable().optional(),
+    containerId: id.nullable().optional(),
+    startBinding: binding.nullable().optional(),
+    endBinding: binding.nullable().optional(),
+    frameId: id.nullable().optional(),
+    fileId: sha256.nullable().optional(),
+  })
+  .passthrough()
+  .superRefine((el, ctx) => {
+    if (hasUnsupportedData(el)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Inline Base64 data and deeply nested payloads are forbidden",
+      });
+    }
+    if (el.type === "image" && !el.fileId && el.status !== "pending") {
+      ctx.addIssue({ code: "custom", message: "Image requires a stored fileId" });
+    }
+  });
+
+const expectedGroupIds = z.array(z.string());
+const expectedPressures = z.array(z.number().finite());
+const positive = z.number().finite().positive();
+const rendererFields = z.object({
+  angle: z.number().finite(),
+  backgroundColor: z.string(),
+  strokeColor: z.string(),
+  fillStyle: z.string(),
+  strokeWidth: z.number().finite(),
+  strokeStyle: z.string(),
+  roughness: z.number().finite(),
+  opacity: z.number().finite().min(0).max(100),
+  seed: z.number().int(),
+  roundness: z.record(z.unknown()).nullable(),
+});
+
+export const liveElement = storedLiveElement
+  .superRefine((el, ctx) => {
+    function requireField(field: keyof typeof el, present: boolean) {
+      if (!present)
+        ctx.addIssue({ code: "custom", path: [field], message: `Required for ${el.type}` });
+    }
+    for (const field of ["x", "y", "width", "height"] as const) {
+      requireField(field, el[field] !== undefined);
+    }
+    // Previously stored scenes still use the read schema above.
+    const rendering = rendererFields.safeParse(el);
+    if (!rendering.success) {
+      for (const issue of rendering.error.issues) ctx.addIssue(issue);
+    }
+    requireField("groupIds", expectedGroupIds.safeParse(el.groupIds).success);
+    switch (el.type) {
+      case "line":
+      case "arrow":
+        requireField("points", !!el.points?.length);
+        break;
+      case "freedraw":
+        requireField("points", !!el.points?.length);
+        requireField("simulatePressure", typeof el.simulatePressure === "boolean");
+        if (el.simulatePressure === false) {
+          const pressures = expectedPressures.safeParse(el.pressures);
+          requireField(
+            "pressures",
+            pressures.success && pressures.data.length === el.points?.length,
+          );
+        }
+        break;
+      case "text":
+        requireField("text", typeof el.text === "string");
+        requireField("originalText", typeof el.originalText === "string");
+        for (const field of ["fontSize", "fontFamily", "lineHeight"] as const) {
+          requireField(field, positive.safeParse(el[field]).success);
+        }
+        break;
+      case "image":
+        requireField("fileId", !!el.fileId);
+        requireField("scale", point.safeParse(el.scale).success);
+        break;
+      case "frame":
+      case "magicframe":
+        if (el.name !== undefined && el.name !== null && typeof el.name !== "string") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["name"],
+            message: "Frame name must be string or null",
+          });
+        }
+        break;
+    }
+  })
+  .transform((el) =>
+    (el.type === "frame" || el.type === "magicframe") && el.name === undefined
+      ? { ...el, name: null }
+      : el,
+  );
+
+export function normalizeStoredElement<T extends z.infer<typeof storedLiveElement>>(el: T): T {
+  const normalized: Record<string, unknown> = { ...el };
+  if (typeof normalized.angle !== "number" || !Number.isFinite(normalized.angle))
+    normalized.angle = 0;
+  if (typeof normalized.backgroundColor !== "string") normalized.backgroundColor = "transparent";
+  if (typeof normalized.strokeColor !== "string") normalized.strokeColor = "#1e1e1e";
+  if (typeof normalized.fillStyle !== "string") normalized.fillStyle = "solid";
+  if (typeof normalized.strokeWidth !== "number" || !Number.isFinite(normalized.strokeWidth))
+    normalized.strokeWidth = 2;
+  if (typeof normalized.strokeStyle !== "string") normalized.strokeStyle = "solid";
+  if (typeof normalized.roughness !== "number" || !Number.isFinite(normalized.roughness))
+    normalized.roughness = 0;
+  if (
+    typeof normalized.opacity !== "number" ||
+    !Number.isFinite(normalized.opacity) ||
+    normalized.opacity < 0 ||
+    normalized.opacity > 100
+  ) {
+    normalized.opacity = 100;
+  }
+  if (typeof normalized.seed !== "number" || !Number.isInteger(normalized.seed))
+    normalized.seed = 1;
+  if (
+    normalized.roundness !== null &&
+    (typeof normalized.roundness !== "object" || Array.isArray(normalized.roundness))
+  ) {
+    normalized.roundness = null;
+  }
+  if (!expectedGroupIds.safeParse(normalized.groupIds).success) normalized.groupIds = [];
+  if (
+    (el.type === "frame" || el.type === "magicframe") &&
+    typeof normalized.name !== "string" &&
+    normalized.name !== null
+  ) {
+    normalized.name = null;
+  }
+  return normalized as T;
+}
+
+export const tombstone = z.object({
+  id,
+  version: counter,
+  versionNonce: nonce,
+  isDeleted: z.literal(true),
+  deletedAt: counter.optional(),
+  deletedRevision: counter.optional(),
+});
+export const element = z.union([tombstone, liveElement]);
+export type LiveElement = z.infer<typeof liveElement>;
+export type Element = z.infer<typeof element>;
+export function layerIdOf(element: LiveElement): string {
+  const whiteboard = element.customData?.whiteboard;
+  const layer =
+    typeof whiteboard === "object" && whiteboard !== null && "layerId" in whiteboard
+      ? whiteboard.layerId
+      : undefined;
+  return id.safeParse(layer).data ?? "default";
+}
+
+export type Tombstone = z.infer<typeof tombstone>;
+
+const checkUnique = (elements: { id: string }[]) =>
+  new Set(elements.map((entry) => entry.id)).size === elements.length;
+
+export const browserBatch = z.object({
+  batchId: id,
+  senderClientId: id,
+  baseRevision: counter,
+  elements: z.array(element).min(1).refine(checkUnique, "Duplicate element ID"),
+});
+
+const geometry = {
+  id,
+  expectedVersion: counter.optional(),
+  x: z.number().finite().default(0),
+  y: z.number().finite().default(0),
+  width: z.number().finite().nonnegative().optional(),
+  height: z.number().finite().nonnegative().optional(),
+  frameId: id.nullable().optional(),
+};
+const operation = z.discriminatedUnion("type", [
+  z.object({
+    ...geometry,
+    type: z.literal("box"),
+    text: z.string().optional(),
+    textId: id.optional(),
+  }),
+  z.object({
+    ...geometry,
+    type: z.literal("text"),
+    text: z.string().min(1),
+    containerId: id.nullable().optional(),
+  }),
+  z.object({
+    ...geometry,
+    type: z.literal("arrow"),
+    points: z.array(point).min(2).optional(),
+    startId: id.nullable().optional(),
+    endId: id.nullable().optional(),
+  }),
+  z.object({ ...geometry, type: z.literal("frame"), name: z.string().nullable().optional() }),
+  z.object({ ...geometry, type: z.literal("image"), fileId: sha256 }),
+  z.object({ type: z.literal("raw"), id, expectedVersion: counter.optional(), element }),
+  z.object({ type: z.literal("delete"), id, expectedVersion: counter.optional() }),
+]);
+
+export const agentBatch = z
+  .object({
+    idempotencyKey: id,
+    baseRevision: counter.optional(),
+    operations: z.array(operation).default([]),
+    elements: z.array(element).refine(checkUnique, "Duplicate element ID").default([]),
+    expectedVersions: z.record(id, counter).default({}),
+  })
+  .superRefine((batch, ctx) => {
+    const entries = [...batch.elements, ...batch.operations];
+    if (!entries.length || !checkUnique(entries)) {
+      ctx.addIssue({ code: "custom", message: "Provide changes with distinct IDs" });
+    }
+    if (
+      batch.baseRevision === undefined &&
+      (batch.elements.some((entry) => !Object.hasOwn(batch.expectedVersions, entry.id)) ||
+        batch.operations.some((op) => op.expectedVersion === undefined))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Provide baseRevision or expected versions (0 for new IDs)",
+      });
+    }
+    for (const op of batch.operations) {
+      if (op.type === "raw" && op.id !== op.element.id) {
+        ctx.addIssue({ code: "custom", message: "Raw operation IDs must match" });
+      }
+    }
+  });
+
+export const createBoard = z.object({
+  name: z.string().trim().min(1).max(128),
+  slug: id.optional(),
+});
+export const restoreBatch = z.object({ expectedRevision: counter, idempotencyKey: id });
+export const sessionRequest = z.object({ token: z.string().min(1).max(4096) });
+
+export const envSchema = z.object({
+  HOST: z.string().default("127.0.0.1"),
+  PORT: z.coerce.number().int().min(0).max(65535).default(3000),
+  AUTH_MODE: z.enum(["none", "token", "proxy-header"]).default("none"),
+  WHITEBOARD_API_TOKEN: z.string().min(1).max(4096).optional(),
+  TRUSTED_PROXY_IPS: z.string().optional(),
+  ALLOWED_PROXY_USERS: z.string().optional(),
+  ALLOWED_HOSTS: z.string().optional(),
+  ALLOWED_ORIGINS: z.string().optional(),
+  COOKIE_SECURE: z.enum(["auto", "true", "false"]).default("auto"),
+  DATA_DIR: z.string().default("./data"),
+  WEB_DIST: z.string().optional(),
+});
+
+const normalizedStoredElement = storedLiveElement.transform((el) => normalizeStoredElement(el));
+
+export const scene = z.object({
+  id,
+  slug: id,
+  name: z.string(),
+  revision: counter,
+  elements: z.array(normalizedStoredElement),
+  tombstones: z.array(tombstone),
+});
+export const ack = z.object({
+  type: z.literal("ack"),
+  batchId: id,
+  revision: counter,
+  accepted: z.array(id),
+  canonicalElements: z.array(z.union([tombstone, normalizedStoredElement])),
+  replayed: z.literal(true).optional(),
+});
+export const serverEvent = z.discriminatedUnion("type", [
+  ack,
+  z.object({
+    type: z.literal("delta"),
+    revision: counter,
+    elements: z.array(z.union([tombstone, normalizedStoredElement])),
+  }),
+  z.object({ type: z.literal("sync_required"), revision: counter, batchId: id.optional() }),
+  z.object({
+    type: z.literal("error"),
+    status: z.number(),
+    error: z.string(),
+    batchId: id.optional(),
+  }),
+]);
+export type Scene = z.infer<typeof scene>;
+export type BrowserBatch = z.infer<typeof browserBatch>;
+export type AgentBatch = z.infer<typeof agentBatch>;
+export type Ack = z.infer<typeof ack>;
+
+export function winsLww(
+  incoming: Pick<Element, "version" | "versionNonce">,
+  current?: Pick<Element, "version" | "versionNonce">,
+) {
+  return (
+    !current ||
+    incoming.version > current.version ||
+    (incoming.version === current.version && incoming.versionNonce < current.versionNonce)
+  );
+}
+
+export { brokenReferences, repairReferences } from "./references";

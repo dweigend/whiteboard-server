@@ -28,6 +28,15 @@ bun install
 bun run verify
 ```
 
+For the Chromium sync regressions, use the Playwright browser installed by
+`bunx playwright install chromium` or set `CHROMIUM_EXECUTABLE` to an existing
+Chromium executable.
+
+```bash
+heavy-slot bun run --cwd packages/web build
+heavy-slot bun run verify:browser
+```
+
 Architecture & contracts: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Inspiration & Credits

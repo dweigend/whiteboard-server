@@ -1,10 +1,7 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
-const ROOT = process.cwd();
-const NODE_MODULES = join(ROOT, "node_modules");
-
-const ALLOWED_TOKENS = new Set([
+const allowed = new Set([
   "MIT",
   "Apache-2.0",
   "BSD-2-Clause",
@@ -13,83 +10,116 @@ const ALLOWED_TOKENS = new Set([
   "CC0-1.0",
   "Zlib",
   "0BSD",
-  "BlueOak-1.0.0",
-  "Python-2.0",
-  "Unlicense",
-  "CC-BY-4.0",
-  "MPL-2.0", // only permitted in dual-licensed expressions like "(MPL-2.0 OR Apache-2.0)"
+]);
+const reviewed = new Map([
+  ["fuzzy@0.1.3", { file: "LICENSE-MIT", license: "MIT" }],
+  ["khroma@2.1.0", { file: "license", license: "MIT" }],
 ]);
 
-const FORBIDDEN_PACKAGES = new Set([
-  "tldraw",
-  "@tldraw/tldraw",
-  "@tldraw/tlschema",
-  "@tldraw/sync",
-]);
+function isAllowedExpression(expression: string): boolean {
+  const tokens = expression.match(/[^\s()]+|[()]/g) ?? [];
+  let cursor = 0;
+  let invalid = false;
 
-function isAllowedExpression(expr: string): boolean {
-  const cleaned = expr.replace(/[()]/g, " ").trim();
-  if (!cleaned) return false;
-  // Support OR expressions: at least one branch must be fully allowed (excluding standalone MPL-2.0)
-  const orBranches = cleaned.split(/\s+OR\s+/i);
-  return orBranches.some((branch) => {
-    const andParts = branch.split(/\s+AND\s+/i).map((p) => p.trim());
-    return andParts.every((p) => p !== "MPL-2.0" && ALLOWED_TOKENS.has(p));
-  });
-}
-
-if (!existsSync(NODE_MODULES)) {
-  console.log("License check skipped (no node_modules installed yet).");
-  process.exit(0);
-}
-
-const violations: string[] = [];
-const warnings: string[] = [];
-
-function checkPkgDir(pkgDir: string, pkgName: string): void {
-  if (FORBIDDEN_PACKAGES.has(pkgName)) {
-    violations.push(`Forbidden package: ${pkgName}`);
-    return;
-  }
-  const pkgJsonPath = join(pkgDir, "package.json");
-  if (!existsSync(pkgJsonPath)) return;
-  const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
-    name?: string;
-    version?: string;
-    license?: string | { type?: string };
-  };
-  const lic = typeof pkg.license === "string" ? pkg.license : pkg.license?.type;
-  if (!lic) {
-    warnings.push(`Missing license field: ${pkgName}@${pkg.version ?? "?"}`);
-    return;
-  }
-  if (!isAllowedExpression(lic)) {
-    violations.push(`Disallowed license "${lic}" on ${pkgName}@${pkg.version ?? "?"}`);
-  }
-}
-
-for (const entry of readdirSync(NODE_MODULES)) {
-  if (entry.startsWith(".")) continue;
-  const full = join(NODE_MODULES, entry);
-  if (entry.startsWith("@")) {
-    for (const sub of readdirSync(full)) {
-      checkPkgDir(join(full, sub), `${entry}/${sub}`);
+  function term(): boolean {
+    const token = tokens[cursor++];
+    if (token === "(") {
+      const value = disjunction();
+      if (tokens[cursor++] !== ")") invalid = true;
+      return value;
     }
-  } else {
-    checkPkgDir(full, entry);
+    if (!token || [")", "AND", "OR", "WITH"].includes(token)) {
+      invalid = true;
+      return false;
+    }
+    return allowed.has(token);
+  }
+
+  function conjunction(): boolean {
+    let value = term();
+    while (tokens[cursor] === "AND") {
+      cursor++;
+      const next = term();
+      value = value && next;
+    }
+    return value;
+  }
+
+  function disjunction(): boolean {
+    let value = conjunction();
+    while (tokens[cursor] === "OR") {
+      cursor++;
+      const next = conjunction();
+      value = value || next;
+    }
+    return value;
+  }
+
+  const value = disjunction();
+  return value && !invalid && cursor === tokens.length;
+}
+
+const seen = new Set<string>();
+const violations: string[] = [];
+
+function checkPackage(path: string) {
+  const manifest = join(path, "package.json");
+  if (!existsSync(manifest)) return;
+  const dir = realpathSync(path);
+  if (seen.has(dir)) return;
+  seen.add(dir);
+  const pkg = JSON.parse(readFileSync(manifest, "utf8")) as {
+    name: string;
+    version: string;
+    license?: string | { type?: string };
+    dependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+    peerDependencies?: Record<string, string>;
+  };
+  const id = `${pkg.name}@${pkg.version}`;
+  if (pkg.name === "tldraw" || pkg.name.startsWith("@tldraw/")) {
+    violations.push(`Forbidden package ${id}`);
+  }
+  const detected = reviewed.get(id);
+  const license = typeof pkg.license === "string" ? pkg.license : pkg.license?.type;
+  const expression =
+    license ?? (detected && existsSync(join(dir, detected.file)) ? detected.license : "");
+  if (!isAllowedExpression(expression))
+    violations.push(`${id} has a missing or disallowed license (${expression})`);
+  for (const name of Object.keys({
+    ...pkg.dependencies,
+    ...pkg.optionalDependencies,
+    ...pkg.peerDependencies,
+  })) {
+    for (let ancestor = dir; ancestor !== dirname(ancestor); ancestor = dirname(ancestor)) {
+      const candidate = join(ancestor, "node_modules", name);
+      if (existsSync(join(candidate, "package.json"))) {
+        checkPackage(candidate);
+        break;
+      }
+    }
   }
 }
 
-if (warnings.length > 0) {
-  console.warn(
-    `License warnings (${warnings.length}):\n${warnings
-      .slice(0, 10)
-      .map((w) => `  - ${w}`)
-      .join("\n")}`,
-  );
+function checkModules(directory: string) {
+  if (!existsSync(directory)) return;
+  for (const entry of readdirSync(directory)) {
+    const path = join(directory, entry);
+    if (entry.startsWith("@")) {
+      for (const name of readdirSync(path)) checkPackage(join(path, name));
+    } else if (!entry.startsWith(".")) {
+      checkPackage(path);
+    }
+  }
 }
-if (violations.length > 0) {
-  console.error(`License check failed:\n${violations.map((v) => `  - ${v}`).join("\n")}`);
-  process.exit(1);
+
+if (!existsSync("node_modules")) throw new Error("Run bun install before checking licenses");
+checkModules("node_modules");
+for (const workspace of readdirSync("packages"))
+  checkModules(resolve("packages", workspace, "node_modules"));
+if (violations.length) {
+  console.error(violations.join("\n"));
+  process.exitCode = 1;
+} else {
+  console.log(`License allowlist check passed for ${seen.size} installed package instances.`);
 }
-console.log("License allowlist check passed.");
