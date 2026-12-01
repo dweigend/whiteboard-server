@@ -1,0 +1,5 @@
+# Third-Party Notices
+
+This project is licensed under the MIT License. It incorporates third-party open-source packages and bundled fonts under permissive licenses (`MIT`, `Apache-2.0`, `BSD`, `ISC`, `CC0-1.0`, `Zlib`).
+
+When `packages/web` bundles `@excalidraw/excalidraw`, its transitive dependency notices and bundled font licenses will be listed here and verified automatically during Milestone 1.
