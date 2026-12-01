@@ -29,15 +29,33 @@ function textElement(base: LiveElement, text: string, containerId?: string | nul
   };
 }
 
-function withOrigin(customData: LiveElement["customData"], origin: string) {
+type MetadataPatch = Pick<
+  Extract<AgentBatch["operations"][number], { type: "update" }>,
+  "origin" | "ref"
+>;
+
+function withMetadata(customData: LiveElement["customData"], { origin, ref }: MetadataPatch) {
   const whiteboard = customData?.whiteboard;
   if (
     whiteboard !== undefined &&
     (typeof whiteboard !== "object" || whiteboard === null || Array.isArray(whiteboard))
   ) {
-    throw new HttpError(400, "Origin requires object-valued customData.whiteboard");
+    throw new HttpError(
+      400,
+      "Origin and reference metadata require object-valued customData.whiteboard",
+    );
   }
-  return { ...customData, whiteboard: { ...whiteboard, origin } };
+  const { ref: previousRef, ...metadata } =
+    (whiteboard as Record<string, unknown> | undefined) ?? {};
+  const reference = ref === undefined ? previousRef : ref;
+  return {
+    ...customData,
+    whiteboard: {
+      ...metadata,
+      ...(origin === undefined ? {} : { origin }),
+      ...(reference == null ? {} : { ref: reference }),
+    },
+  };
 }
 
 export function isTextContainer(element: LiveElement) {
@@ -80,6 +98,7 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
         expectedVersion: _expectedVersion,
         expectedTextVersion: _expectedTextVersion,
         origin,
+        ref,
         text,
         ...fields
       } = op;
@@ -92,6 +111,9 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
       if (fields.name !== undefined && old.type !== "frame" && old.type !== "magicframe") {
         throw new HttpError(400, "Only frames can be named");
       }
+      if (ref !== undefined && old.type !== "frame") {
+        throw new HttpError(400, "Reference metadata requires a frame");
+      }
       const container = isTextContainer(old);
       if (text !== undefined && !container && old.type !== "text") {
         throw new HttpError(400, "Text requires a text element or a container with a bound label");
@@ -100,7 +122,9 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
         ...old,
         ...fields,
         ...(old.type === "text" && text !== undefined ? { text, originalText: text } : {}),
-        ...(origin === undefined ? {} : { customData: withOrigin(old.customData, origin) }),
+        ...(origin === undefined && ref === undefined
+          ? {}
+          : { customData: withMetadata(old.customData, { origin, ref }) }),
         version: nextVersion(old.version),
       };
       output.push(updated);
@@ -156,10 +180,12 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
       locked: false,
     };
     switch (op.type) {
+      case "diamond":
+      case "ellipse":
       case "box": {
         const width = op.width ?? 160;
         const height = op.height ?? 88;
-        output.push({ ...base, width, height });
+        output.push({ ...base, type: op.type === "box" ? "rectangle" : op.type, width, height });
         if (op.text) {
           const id = op.textId ?? `${op.id.slice(0, 118)}_text`;
           const existing = current.get(id);
@@ -173,7 +199,7 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
                 id,
                 version: 1,
                 x: op.x + 5,
-                y: op.y + (height - 23) / 2,
+                y: op.y + (height - op.text.split("\n").length * 23) / 2,
                 width: Math.max(0, width - 10),
                 height: undefined,
               },
@@ -212,8 +238,10 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
           points,
           startBinding: binding(op.startId),
           endBinding: binding(op.endId),
-          startArrowhead: null,
-          endArrowhead: "arrow",
+          startArrowhead: op.startArrowhead ?? null,
+          endArrowhead: op.endArrowhead === undefined ? "arrow" : op.endArrowhead,
+          strokeStyle: op.strokeStyle ?? base.strokeStyle,
+          strokeWidth: op.strokeWidth ?? base.strokeWidth,
           elbowed: false,
         });
         break;
@@ -225,6 +253,7 @@ export function compile(batch: AgentBatch, current: ReadonlyMap<string, Element>
           width: base.width ?? 480,
           height: base.height ?? 320,
           name: op.name ?? null,
+          ...(op.ref ? { customData: withMetadata(base.customData, { ref: op.ref }) } : {}),
         });
         break;
       case "image":

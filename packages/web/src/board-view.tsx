@@ -1,20 +1,31 @@
 import type { BoardComment } from "@whiteboard/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { listComments } from "./api";
-import { Canvas, type CanvasHandlers, type Editor, type View } from "./canvas";
-import { ChatPanel } from "./chat-panel";
-import { CommentFeed, type Thread, groupThreads } from "./comments";
-import { CommentsPanel } from "./comments-panel";
-import { FeedbackPanel } from "./feedback-panel";
+import { Canvas, type CanvasHandlers, type Editor, type Theme, type View } from "./canvas";
+import { type Chrome, ChromeContext } from "./chrome";
+import { CommentFeed, groupPins, isPending } from "./comments";
+import { dispatches as dispatchStore, sending as sendingStore } from "./dispatch";
+import { focusCanvas } from "./floating";
 import { Icon } from "./icons";
-import { MermaidDialog } from "./mermaid-dialog";
-import { CommentPins, type Point, PointPicker } from "./pins";
-import { jumpTo } from "./scene";
+import { LibraryPanel } from "./library-panel";
+import { Composer, Placement, useMagicPenShortcut } from "./magic-pen";
+import { type TaskContext, outbox, submitTask } from "./outbox";
+import { DraftCard, PinCard } from "./pin-card";
+import { Pins } from "./pins";
+import { Queue } from "./queue";
+import { ReferenceFrame } from "./reference-frame";
+import { type Target, jumpTo, selectionTarget, targetPoint } from "./scene";
+import { useStore } from "./store";
 import { RequestError, type Status } from "./sync";
-import { IconButton, message, useReport } from "./ui";
+import { IconButton, message, useEscape, useReport, useStored } from "./ui";
 import type { Workspace } from "./workspace";
 
-export type Panel = "comments" | "chat" | "feedback";
+/** Only one of these covers the board at a time. */
+type Open =
+  | { type: "placing" }
+  | { type: "composer"; target: Target }
+  | { type: "pin"; id: string }
+  | { type: "queue" };
 
 /** Everything that belongs to one open board. Remount it to switch boards. */
 export function BoardView({
@@ -22,11 +33,11 @@ export function BoardView({
   workspace,
   session,
   locked,
-  sidebarOpen,
-  panel,
-  isCompact,
-  onSidebar,
-  onPanel,
+  theme,
+  boardsOpen,
+  onTheme,
+  onBoards,
+  onCloseBoards,
   onEditor,
   onMissing,
   onOpenDefault,
@@ -35,11 +46,11 @@ export function BoardView({
   workspace: Workspace | undefined;
   session: number;
   locked: boolean;
-  sidebarOpen: boolean;
-  panel: Panel | undefined;
-  isCompact: () => boolean;
-  onSidebar: () => void;
-  onPanel: (panel: Panel | undefined) => void;
+  theme: Theme;
+  boardsOpen: boolean;
+  onTheme: () => void;
+  onBoards: () => void;
+  onCloseBoards: () => void;
   onEditor: (editor: Editor | undefined) => void;
   /** Must be stable, like `onEditor`, because both belong to the sync handlers. */
   onMissing: () => void;
@@ -47,19 +58,25 @@ export function BoardView({
 }) {
   const report = useReport();
   const [editor, setEditor] = useState<Editor>();
-  const [view, setView] = useState<View>({ selectedIds: [], empty: true });
+  const [view, setView] = useState<View>({
+    selectedIds: [],
+    zen: false,
+    grid: false,
+    help: false,
+  });
   const [status, setStatus] = useState<Status>("Connecting…");
-  const [revision, setRevision] = useState(0);
   const [ready, setReady] = useState(false);
   const [missing, setMissing] = useState(false);
   const [connectionError, setConnectionError] = useState("");
   const [editError, setEditError] = useState("");
   const [comments, setComments] = useState<BoardComment[]>();
   const [commentsError, setCommentsError] = useState("");
-  const [active, setActive] = useState<string>();
-  const [picking, setPicking] = useState(false);
-  const [point, setPoint] = useState<Point>();
-  const [importing, setImporting] = useState(false);
+  const [open, setOpen] = useState<Open>();
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [hideDone, setHideDone] = useStored("hide-done", false);
+  const dispatches = useStore(dispatchStore);
+  const sending = useStore(sendingStore);
+  const allDrafts = useStore(outbox);
 
   const feed = useMemo(() => new CommentFeed(() => listComments(boardId), setComments), [boardId]);
   const loadComments = useCallback(
@@ -79,7 +96,6 @@ export function BoardView({
       },
       view: setView,
       status: setStatus,
-      revision: setRevision,
       ready: () => setReady(true),
       missing() {
         setMissing(true);
@@ -105,197 +121,237 @@ export function BoardView({
     [feed, loadComments, onEditor, onMissing, report],
   );
 
-  const threads = useMemo(() => comments && groupThreads(comments), [comments]);
-  const open = (!missing && threads?.filter(({ resolved }) => !resolved)) || [];
-  const activeThread = threads?.find(({ threadId }) => threadId === active);
-  const pins = panel === "comments" ? open : [];
-  const shownPins = activeThread && !pins.includes(activeThread) ? [...pins, activeThread] : pins;
-
+  const pins = useMemo(() => comments && groupPins(comments), [comments]);
+  const drafts = useMemo(
+    () => allDrafts.filter((draft) => draft.boardId === boardId),
+    [allDrafts, boardId],
+  );
   const board = workspace?.boards.find(({ id }) => id === boardId);
-  const project = workspace?.projects.find(({ id }) => id === board?.projectId);
   const name = board?.name ?? (missing ? "Board not found" : "Whiteboard");
   useEffect(() => {
     document.title = name === "Whiteboard" ? name : `${name} – Whiteboard`;
   }, [name]);
 
-  const unavailable = missing || !editor || !ready;
+  const enabled = ready && !locked && !missing && editor !== undefined;
+  const context: TaskContext | undefined = editor && {
+    boardId,
+    board,
+    targets: workspace?.targets,
+    editor,
+    report,
+    onCreated: (comment) => feed.receive({ type: "comment:created", boardId, comment }),
+  };
+  const openId = open?.type === "pin" ? open.id : undefined;
+  const openPin = pins?.find(({ id }) => id === openId);
+  const openDraft = drafts.find(({ id }) => id === openId);
+  const shownPins = pins?.filter(
+    ({ id, status }) => !hideDone || status !== "done" || id === openId,
+  );
+  const armed = open?.type === "placing" || open?.type === "composer";
+  // An open pin can be deleted elsewhere, which closes its card.
+  const covered = armed || open?.type === "queue" || openPin || openDraft;
 
-  function showThread(thread: Thread) {
-    setActive(thread.threadId);
-    if (editor) jumpTo(editor.api, thread);
-    // On small screens the panel covers the board. The pin opens it again.
-    if (isCompact()) onPanel(undefined);
+  const close = useCallback(() => {
+    setOpen(undefined);
+    focusCanvas();
+  }, []);
+
+  function show(next: Open) {
+    onCloseBoards();
+    setOpen(next);
   }
 
-  function togglePanel(next: Panel) {
-    setActive(undefined);
-    onPanel(panel === next ? undefined : next);
+  function toggleMagicPen() {
+    if (!editor || armed) return close();
+    const target = selectionTarget(editor.api.getSceneElements(), view.selectedIds);
+    show(target ? { type: "composer", target } : { type: "placing" });
+  }
+  useMagicPenShortcut(enabled, toggleMagicPen);
+
+  // Excalidraw focuses the links in its help dialog, which are hidden here. The focus stays
+  // outside, where the dialog doesn't see Escape.
+  useEscape(view.help, () => editor?.api.updateScene({ appState: { openDialog: null } }));
+
+  function select(id: string) {
+    show({ type: "pin", id });
   }
 
-  const cancelPicking = useCallback(() => setPicking(false), []);
+  function submit(body: string, target: Target) {
+    if (context) submitTask(context, body, target);
+    close();
+  }
+
+  const frameId = view.selectedIds.length === 1 ? view.selectedIds[0] : undefined;
+  const chrome: Chrome = {
+    disabled: !enabled,
+    armed,
+    queueOpen: open?.type === "queue",
+    libraryOpen,
+    pending: missing ? 0 : (pins?.filter(isPending).length ?? 0) + drafts.length,
+    working: pins?.some(({ status }) => status === "working") ?? false,
+    grid: view.grid,
+    theme,
+    onMagicPen: toggleMagicPen,
+    onQueue: () => (open?.type === "queue" ? close() : show({ type: "queue" })),
+    onLibrary() {
+      onCloseBoards();
+      setLibraryOpen(!libraryOpen);
+    },
+    onGrid: () => editor?.api.updateScene({ appState: { gridModeEnabled: !view.grid } }),
+    onTheme,
+  };
 
   return (
-    <div className="board" data-picking={picking || undefined}>
-      <header className="topbar">
-        <IconButton
-          icon="sidebar"
-          label={sidebarOpen ? "Hide boards" : "Show boards"}
-          aria-expanded={sidebarOpen}
-          onClick={onSidebar}
-        />
-        <div className="board-title">
-          {project && <span className="board-project">{project.name}</span>}
-          <h1>{name}</h1>
-          {board && board.archivedAt !== null && <span className="tag">Archived</span>}
-        </div>
-        <output className="status" data-status={missing ? undefined : status}>
-          {missing ? "Unavailable" : status}
-        </output>
-        <div className="topbar-actions">
-          <button
-            type="button"
-            className="button quiet"
-            aria-label="Import Mermaid diagram"
-            title="Import Mermaid diagram"
-            disabled={unavailable}
-            onClick={() => setImporting(true)}
-          >
-            <Icon name="diagram" />
-            <span className="label">Mermaid</span>
-          </button>
-          <button
-            type="button"
-            className="button quiet"
-            aria-label={`Comments, ${open.length} open`}
-            title="Comments"
-            aria-expanded={panel === "comments" && !missing}
-            disabled={missing}
-            onClick={() => togglePanel("comments")}
-          >
-            <Icon name="comment" />
-            <span className="label">Comments</span>
-            {open.length > 0 && <span className="count">{open.length}</span>}
-          </button>
-          <button
-            type="button"
-            className="button quiet"
-            aria-label="Agent chat"
-            title="Agent chat"
-            aria-expanded={panel === "chat" && !missing}
-            disabled={missing}
-            onClick={() => togglePanel("chat")}
-          >
-            <Icon name="agent" />
-            <span className="label">Agent chat</span>
-          </button>
-          <button
-            type="button"
-            className="button primary"
-            aria-label="Send to agent"
-            title="Send to agent"
-            aria-expanded={panel === "feedback" && !missing}
-            disabled={missing}
-            onClick={() => togglePanel("feedback")}
-          >
-            <Icon name="send" />
-            <span className="label">Send to agent</span>
-          </button>
-        </div>
-      </header>
-      {!locked && !missing && (connectionError || editError) && (
-        <div className="message" role="alert">
-          <span>{connectionError || editError}</span>
-          {!connectionError && (
-            <IconButton icon="close" label="Dismiss message" onClick={() => setEditError("")} />
-          )}
-        </div>
-      )}
-      <div className="workspace">
-        <section className="stage" aria-label="Canvas">
-          <Canvas boardId={boardId} readOnly={!ready || locked || missing} handlers={handlers} />
-          {editor && !missing && (
-            <CommentPins
-              api={editor.api}
-              threads={shownPins}
-              active={active}
-              draft={point}
-              onSelect={(thread) => {
-                setActive(thread.threadId);
-                onPanel("comments");
-              }}
-            />
-          )}
-          {editor && picking && (
-            <PointPicker
-              api={editor.api}
-              onPick={(next) => {
-                setPoint(next);
-                setPicking(false);
-              }}
-              onCancel={cancelPicking}
-            />
-          )}
-          {!ready && !missing && !connectionError && !locked && (
-            <p className="stage-loading">Loading board…</p>
-          )}
-          {missing && (
-            <div className="stage-missing" role="alert">
-              <h2>This board isn't available</h2>
-              <p>It may have been deleted, or the link may be wrong.</p>
-              <button type="button" className="button primary" onClick={onOpenDefault}>
-                Open the default board
-              </button>
-            </div>
-          )}
-        </section>
-        <CommentsPanel
-          hidden={panel !== "comments" || missing}
+    <ChromeContext value={chrome}>
+      <section
+        className="stage"
+        aria-label="Canvas"
+        data-zen={view.zen || undefined}
+        onPointerDownCapture={(event) => {
+          // Drawing matters more than an open card, and text in a card is kept. The composer
+          // stays, because moving the board around can be part of writing a task.
+          if (!(event.target instanceof HTMLCanvasElement)) return;
+          onCloseBoards();
+          if (open?.type === "queue" || open?.type === "pin") setOpen(undefined);
+        }}
+      >
+        <h1 className="sr-only">{name}</h1>
+        <Canvas
           boardId={boardId}
-          editor={editor}
-          view={view}
-          threads={threads}
-          error={commentsError}
-          active={active}
-          point={point}
-          onActivate={showThread}
-          onPickPoint={() => setPicking(true)}
-          onClearPoint={(sent) =>
-            setPoint((current) => (sent && current !== sent ? current : undefined))
-          }
-          onEvent={(event) => feed.receive(event)}
-          onReload={loadComments}
-          onClose={() => togglePanel("comments")}
+          readOnly={!ready || locked || missing}
+          theme={theme}
+          handlers={handlers}
         />
-        <ChatPanel
-          hidden={panel !== "chat" || missing}
-          session={session}
-          boardId={boardId}
-          board={board}
-          targets={workspace?.targets}
-          editor={editor}
-          view={view}
-          threads={threads}
-          error={commentsError}
-          onEvent={(event) => feed.receive(event)}
-          onReload={loadComments}
-          onClose={() => togglePanel("chat")}
-        />
-        <FeedbackPanel
-          hidden={panel !== "feedback" || missing}
-          session={session}
-          boardId={boardId}
-          board={board}
-          targets={workspace?.targets}
-          editor={editor}
-          view={view}
-          revision={revision}
-          threads={threads}
-          onClose={() => togglePanel("feedback")}
-        />
-      </div>
-      {importing && editor && (
-        <MermaidDialog boardId={boardId} editor={editor} onClose={() => setImporting(false)} />
-      )}
-    </div>
+        <div className="switcher-slot">
+          <button
+            type="button"
+            className="switcher"
+            aria-label={`${boardsOpen ? "Hide" : "Show"} boards, current board: ${name}`}
+            title={missing ? "Unavailable" : `${name} — ${status}`}
+            aria-expanded={boardsOpen}
+            onClick={onBoards}
+          >
+            <span className="dot" data-status={missing ? undefined : status} />
+            <span className="switcher-name">{name}</span>
+            {board && board.archivedAt !== null && <span className="tag">Archived</span>}
+            <Icon name="chevron" />
+          </button>
+          <output className="status sr-only">{missing ? "Unavailable" : status}</output>
+        </div>
+        {!locked && !missing && (connectionError || editError) && (
+          <div className="message" role="alert">
+            <span>{connectionError || editError}</span>
+            {!connectionError && (
+              <IconButton icon="close" label="Dismiss message" onClick={() => setEditError("")} />
+            )}
+          </div>
+        )}
+        {editor && !missing && (
+          <Pins
+            api={editor.api}
+            pins={shownPins ?? []}
+            drafts={drafts}
+            dispatches={dispatches}
+            sending={sending}
+            active={openId}
+            composing={
+              open?.type === "composer"
+                ? targetPoint(editor.api.getSceneElements(), open.target)
+                : undefined
+            }
+            onSelect={select}
+          />
+        )}
+        {enabled && context && (
+          <>
+            {frameId && !covered && !view.zen && (
+              <ReferenceFrame key={frameId} api={editor.api} frameId={frameId} />
+            )}
+            {libraryOpen && (
+              <LibraryPanel
+                editor={editor}
+                selectedIds={view.selectedIds}
+                theme={theme}
+                session={session}
+                onInserted={() => {
+                  // On a phone, the panel covers the result.
+                  if (matchMedia("(max-width: 729px)").matches) setLibraryOpen(false);
+                  focusCanvas();
+                }}
+                onClose={() => {
+                  setLibraryOpen(false);
+                  focusCanvas();
+                }}
+              />
+            )}
+            {open?.type === "placing" && (
+              <Placement
+                api={editor.api}
+                onPlace={(target) => setOpen({ type: "composer", target })}
+                onCancel={close}
+              />
+            )}
+            {open?.type === "composer" && (
+              <Composer
+                api={editor.api}
+                boardId={boardId}
+                target={open.target}
+                onSubmit={(body) => submit(body, open.target)}
+                onClose={close}
+              />
+            )}
+            {open?.type === "queue" && (
+              <Queue
+                api={editor.api}
+                boardId={boardId}
+                pins={pins}
+                drafts={drafts}
+                error={commentsError}
+                hideDone={hideDone}
+                onHideDone={setHideDone}
+                onSelect={(id) => {
+                  const pin = pins?.find((entry) => entry.id === id);
+                  if (pin) jumpTo(editor.api, pin.anchor, pin.orphaned);
+                  select(id);
+                }}
+                onAsk={(body) => submit(body, { type: "board" })}
+                onReload={loadComments}
+                onClose={close}
+              />
+            )}
+            {openPin && (
+              <PinCard
+                key={openPin.id}
+                context={context}
+                pin={openPin}
+                dispatches={dispatches}
+                sending={sending}
+                onDeleted={({ id }) => {
+                  const comment = comments?.find((entry) => entry.id === id);
+                  if (comment) feed.receive({ type: "comment:deleted", boardId, comment });
+                }}
+                onReload={loadComments}
+                onClose={close}
+              />
+            )}
+            {openDraft && (
+              <DraftCard key={openDraft.id} context={context} draft={openDraft} onClose={close} />
+            )}
+          </>
+        )}
+        {!ready && !missing && !connectionError && !locked && (
+          <p className="stage-loading">Loading board…</p>
+        )}
+        {missing && (
+          <div className="stage-missing" role="alert">
+            <h2>This board isn't available</h2>
+            <p>It may have been deleted, or the link may be wrong.</p>
+            <button type="button" className="button primary" onClick={onOpenDefault}>
+              Open the default board
+            </button>
+          </div>
+        )}
+      </section>
+    </ChromeContext>
   );
 }

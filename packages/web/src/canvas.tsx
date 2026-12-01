@@ -4,11 +4,18 @@ import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/t
 import type { Element } from "@whiteboard/shared";
 import { memo, useEffect, useRef, useState } from "react";
 import { boardApi, uploadAsset } from "./api";
+import { CanvasMenu, TopRight } from "./chrome";
 import { hydrateFiles } from "./files";
 import { BoardSync, type SyncHandlers } from "./sync";
 
-export type Editor = { api: ExcalidrawImperativeAPI; sync: BoardSync };
-export type View = { selectedIds: string[]; empty: boolean };
+export type Editor = {
+  api: ExcalidrawImperativeAPI;
+  sync: BoardSync;
+  /** Loads the images that these elements use. */
+  loadFiles: (elements: readonly ExcalidrawElement[]) => void;
+};
+export type View = { selectedIds: string[]; zen: boolean; grid: boolean; help: boolean };
+export type Theme = "light" | "dark";
 export type CanvasHandlers = Omit<SyncHandlers, "read" | "apply"> & {
   editor: (editor: Editor | undefined) => void;
   view: (view: View) => void;
@@ -25,15 +32,18 @@ const uiOptions = {
     toggleTheme: false,
   },
 } as const;
+const renderTopRight = () => <TopRight />;
 
 /** `handlers` must be stable. Changing it restarts synchronization. */
 export const Canvas = memo(function Canvas({
   boardId,
   readOnly,
+  theme,
   handlers,
 }: {
   boardId: string;
   readOnly: boolean;
+  theme: Theme;
   handlers: CanvasHandlers;
 }) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI>();
@@ -70,7 +80,7 @@ export const Canvas = memo(function Canvas({
       },
     });
     sync.current = connection;
-    handlers.editor({ api, sync: connection });
+    handlers.editor({ api, sync: connection, loadFiles: files.add });
     void connection.start();
     const warn = (event: BeforeUnloadEvent) => {
       if (connection.unsaved) {
@@ -98,7 +108,10 @@ export const Canvas = memo(function Canvas({
     }
   }
 
-  function onChange(elements: readonly ExcalidrawElement[], { selectedElementIds }: AppState) {
+  function onChange(
+    elements: readonly ExcalidrawElement[],
+    { selectedElementIds, zenModeEnabled, gridModeEnabled, openDialog }: AppState,
+  ) {
     sync.current?.capture();
     const selected = Object.keys(selectedElementIds).filter((id) => selectedElementIds[id]);
     const live = selected.length
@@ -106,7 +119,9 @@ export const Canvas = memo(function Canvas({
       : undefined;
     const view = {
       selectedIds: selected.filter((id) => live?.has(id)),
-      empty: elements.every((el) => el.isDeleted),
+      zen: zenModeEnabled,
+      grid: gridModeEnabled,
+      help: openDialog?.name === "help",
     };
     const key = JSON.stringify(view);
     if (key === lastView.current) return;
@@ -118,13 +133,16 @@ export const Canvas = memo(function Canvas({
     <Excalidraw
       excalidrawAPI={setApi}
       initialData={initialData}
-      theme="light"
+      theme={theme}
       viewModeEnabled={readOnly}
       aiEnabled={false}
       validateEmbeddable={false}
       UIOptions={uiOptions}
       generateIdForFile={upload}
       onChange={onChange}
-    />
+      renderTopRightUI={renderTopRight}
+    >
+      <CanvasMenu />
+    </Excalidraw>
   );
 });

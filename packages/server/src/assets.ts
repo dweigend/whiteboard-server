@@ -185,6 +185,8 @@ export class Assets {
       .query<{ sha256: string }, [number]>(`SELECT sha256 FROM assets a
       WHERE uploaded_at < ?
       AND NOT EXISTS (SELECT 1 FROM board_assets b WHERE b.sha256 = a.sha256)
+      AND NOT EXISTS (SELECT 1 FROM library_asset_refs l WHERE l.sha256 = a.sha256)
+      AND NOT EXISTS (SELECT 1 FROM board_comments c WHERE c.snapshot_sha256 = a.sha256)
       AND NOT EXISTS (SELECT 1 FROM feedback_deliveries d WHERE d.screenshot_sha256 = a.sha256)`)
       .all(now - uploadGrace);
     for (const { sha256 } of expired) {

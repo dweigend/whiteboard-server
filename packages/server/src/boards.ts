@@ -3,15 +3,18 @@ import {
   type Ack,
   type AgentBatch,
   type AgentBatchResult,
-  type BoardComment,
   type BoardElementsPage,
   type BoardMetadata,
   type BoardSummary,
+  type Bounds,
   type BrowserBatch,
+  type CanonicalBoardComment,
   type Element,
+  type ImportMermaidRequest,
   LAYOUT_DIAGNOSTIC_LIMIT,
   type LayoutDiagnostic,
   type LiveElement,
+  type ReferenceFrame,
   type Scene,
   type Tombstone,
   brokenReferences,
@@ -19,11 +22,15 @@ import {
   diagnoseLayout,
   elementBounds,
   normalizeStoredElement,
+  originOf,
+  origin as originSchema,
+  referenceFrameMeta,
   repairReferences,
   winsLww,
 } from "@whiteboard/shared";
 import type {
   createBoard,
+  discardOriginOptions,
   listBoardElementsQuery,
   listBoardsQuery,
   patchBoard,
@@ -34,6 +41,7 @@ import type { Comments } from "./comments";
 import { browserReceiptLimit } from "./database";
 import { compile, isTextContainer, nextVersion } from "./dsl";
 import { BoardConflict, HttpError } from "./errors";
+import { compileMermaid } from "./mermaid";
 import { rootProjectId } from "./projects";
 
 const fields = `id, name, slug, revision, project_id AS projectId, description,
@@ -43,12 +51,47 @@ type Commit = {
   ack: Ack & Partial<Pick<AgentBatchResult, "diagnostics">>;
   delta: Element[];
   changed: boolean;
-  updatedComments: BoardComment[];
+  updatedComments: CanonicalBoardComment[];
+  importedBounds?: Bounds;
 };
-type CommandPayload = AgentBatch | BrowserBatch | { snapshot: string; expectedRevision: number };
+type CommandPayload =
+  | AgentBatch
+  | BrowserBatch
+  | ImportMermaidRequest
+  | { snapshot: string; expectedRevision: number };
 
 function assetOf(el?: Element) {
   return el && !el.isDeleted && el.type === "image" ? el.fileId : null;
+}
+
+export function summarizeReferenceFrames(elements: readonly LiveElement[]): ReferenceFrame[] {
+  const children = new Map<string, { count: number; imageIds: Set<string> }>();
+  for (const el of elements) {
+    if (!el.frameId || el.isDeleted) continue;
+    const entry = children.get(el.frameId) ?? { count: 0, imageIds: new Set<string>() };
+    entry.count++;
+    if (el.type === "image" && el.fileId) entry.imageIds.add(el.fileId);
+    children.set(el.frameId, entry);
+  }
+  const frames: ReferenceFrame[] = [];
+  for (const el of elements) {
+    if (el.type !== "frame" || el.isDeleted) continue;
+    const meta = el.customData?.whiteboard;
+    if (typeof meta !== "object" || meta === null || !("ref" in meta)) continue;
+    const ref = referenceFrameMeta.safeParse(meta.ref).data;
+    if (!ref) continue;
+    const entry = children.get(el.id);
+    frames.push({
+      id: el.id,
+      name: typeof el.name === "string" ? el.name : null,
+      role: ref.role,
+      label: ref.label ?? null,
+      bounds: elementBounds(el),
+      childCount: entry?.count ?? 0,
+      imageAssetIds: entry ? [...entry.imageIds].sort() : [],
+    });
+  }
+  return frames;
 }
 
 function digest(value: unknown) {
@@ -269,13 +312,7 @@ export class Boards {
       }
     }
     for (const frame of frames) frame.childCount = children.get(frame.id) ?? 0;
-    const commentCounts = this.db
-      .query<BoardSummary["commentCounts"], [string]>(`
-        SELECT count(*) FILTER (WHERE resolved = 0) AS open,
-          count(*) FILTER (WHERE resolved = 1) AS resolved
-        FROM board_comments WHERE board_id = ?
-      `)
-      .get(boardId);
+    const counts = this.comments.counts(boardId);
     return {
       boardId,
       name,
@@ -285,7 +322,8 @@ export class Boards {
       frames,
       textItems,
       arrowCount: countsByType.arrow ?? 0,
-      commentCounts: commentCounts ?? { open: 0, resolved: 0 },
+      ...counts,
+      referenceFrames: summarizeReferenceFrames(elements),
       bounds: contentBounds(elements),
     };
   }
@@ -444,18 +482,22 @@ export class Boards {
     board: string,
     channel: string,
     commandId: string,
-    payload: CommandPayload,
+    payload: CommandPayload | null,
     changes: (scene: Scene, current: ReadonlyMap<string, Element>) => Element[],
     browserBase?: number,
   ): Commit {
-    const agent = "operations" in payload ? payload : undefined;
-    const key = digest(payload);
+    const agent = payload && "operations" in payload ? payload : undefined;
+    const semantic = channel === "agent" || channel === "mermaid";
+    const key = payload === null ? null : digest(payload);
     const result = this.db.transaction(() => {
-      const stored = this.db
-        .query<{ digest: string; response: string }, [string, string, string]>(
-          "SELECT digest, response FROM board_commands WHERE board_id = ? AND channel = ? AND command_id = ?",
-        )
-        .get(board, channel, commandId);
+      const stored =
+        key === null
+          ? null
+          : this.db
+              .query<{ digest: string; response: string }, [string, string, string]>(
+                "SELECT digest, response FROM board_commands WHERE board_id = ? AND channel = ? AND command_id = ?",
+              )
+              .get(board, channel, commandId);
       const scene = this.read(this.getBoard(board));
       const current = new Map([...scene.elements, ...scene.tombstones].map((el) => [el.id, el]));
       if (stored) {
@@ -469,6 +511,7 @@ export class Boards {
           accepted: string[];
           relevant: string[];
           repairedBindings?: LayoutDiagnostic[];
+          importedBounds?: Bounds;
         };
         const canonicalElements = receipt.relevant.flatMap((id) => {
           const el = current.get(id);
@@ -482,7 +525,7 @@ export class Boards {
             accepted: receipt.accepted,
             replayed: true,
             canonicalElements,
-            ...(agent
+            ...(semantic
               ? {
                   diagnostics: [
                     ...(receipt.repairedBindings ?? []),
@@ -491,6 +534,7 @@ export class Boards {
                 }
               : {}),
           },
+          importedBounds: receipt.importedBounds,
           delta: [],
           changed: false,
           updatedComments: [],
@@ -498,6 +542,20 @@ export class Boards {
       }
       const live = new Map(scene.elements.map((el) => [el.id, el]));
       const submitted = changes(scene, current);
+      if (channel === "discard" && submitted.length === 0) {
+        return {
+          ack: {
+            type: "ack",
+            batchId: commandId,
+            revision: scene.revision,
+            accepted: [],
+            canonicalElements: [],
+          },
+          changed: false,
+          delta: [],
+          updatedComments: [],
+        };
+      }
       const accepted: string[] = [];
       const updated = new Map<string, Element>();
       let lastIndex = scene.elements.at(-1)?.index ?? null;
@@ -505,7 +563,7 @@ export class Boards {
         const previous = current.get(el.id);
         if (
           !winsLww(el, previous) ||
-          (channel === "agent" && previous !== undefined && el.version <= previous.version) ||
+          (semantic && previous !== undefined && el.version <= previous.version) ||
           (browserBase !== undefined &&
             previous?.isDeleted &&
             !el.isDeleted &&
@@ -543,7 +601,7 @@ export class Boards {
         updated.set(el.id, el);
         accepted.push(el.id);
       }
-      if (channel === "agent") {
+      if (semantic) {
         const labels = new Set<string>();
         for (const el of live.values()) {
           if (el.type !== "text" || !el.containerId) continue;
@@ -581,7 +639,7 @@ export class Boards {
       const repairedBindings: LayoutDiagnostic[] = [];
       for (const repaired of repairReferences(live)) {
         if (
-          agent &&
+          semantic &&
           repaired.type === "arrow" &&
           repairedBindings.length < LAYOUT_DIAGNOSTIC_LIMIT
         ) {
@@ -609,8 +667,8 @@ export class Boards {
         live.set(repaired.id, canonical);
       }
 
-      if (channel === "agent") this.saveSnapshot(scene);
-      const updatedComments: BoardComment[] = [];
+      if (semantic || channel === "discard") this.saveSnapshot(scene);
+      const updatedComments: CanonicalBoardComment[] = [];
       for (const el of updated.values()) {
         const prior = current.get(el.id);
         this.write(board, el, prior);
@@ -641,7 +699,7 @@ export class Boards {
         revision,
         accepted,
         canonicalElements,
-        ...(agent
+        ...(semantic
           ? {
               diagnostics: [
                 ...repairedBindings,
@@ -651,19 +709,27 @@ export class Boards {
           : {}),
         ...(revision === scene.revision ? { replayed: true } : {}),
       };
-      this.db.run("INSERT INTO board_commands VALUES (?, ?, ?, ?, ?)", [
-        board,
-        channel,
-        commandId,
-        key,
-        JSON.stringify({
-          accepted,
-          relevant: [...relevant],
-          ...(repairedBindings.length > 0 && {
-            repairedBindings: repairedBindings.slice(0, LAYOUT_DIAGNOSTIC_LIMIT),
+      const importedBounds =
+        channel === "mermaid"
+          ? (contentBounds(
+              submitted.filter((element): element is LiveElement => !element.isDeleted),
+            ) ?? undefined)
+          : undefined;
+      if (key !== null)
+        this.db.run("INSERT INTO board_commands VALUES (?, ?, ?, ?, ?)", [
+          board,
+          channel,
+          commandId,
+          key,
+          JSON.stringify({
+            accepted,
+            relevant: [...relevant],
+            importedBounds,
+            ...(repairedBindings.length > 0 && {
+              repairedBindings: repairedBindings.slice(0, LAYOUT_DIAGNOSTIC_LIMIT),
+            }),
           }),
-        }),
-      ]);
+        ]);
       // Agent and restore idempotency keys are retained for the lifetime of the board.
       if (channel === "browser") {
         this.db.run(
@@ -676,6 +742,7 @@ export class Boards {
       }
       return {
         ack,
+        importedBounds,
         delta: [...updated.values()],
         changed: revision !== scene.revision,
         updatedComments,
@@ -753,6 +820,82 @@ export class Boards {
         throw error;
       }
     });
+  }
+
+  importMermaid(board: string, input: ImportMermaidRequest, publish: (result: Commit) => unknown) {
+    const diagram = compileMermaid(input, `mermaid_${crypto.randomUUID()}`);
+    const commandId = input.idempotencyKey ?? crypto.randomUUID();
+    const result = this.commit(
+      board,
+      "mermaid",
+      commandId,
+      input.idempotencyKey ? input : null,
+      (scene, current) => {
+        if (input.expectedRevision !== undefined && input.expectedRevision !== scene.revision) {
+          this.conflict(scene, "Expected revision changed");
+        }
+        const existing = contentBounds(scene.elements);
+        const x = input.x ?? (existing ? existing.x + existing.width + 120 : 100);
+        const y = input.y ?? existing?.y ?? 100;
+        if (![x, y, x + diagram.bounds.width, y + diagram.bounds.height].every(Number.isFinite)) {
+          throw new HttpError(400, "Mermaid placement exceeds finite board coordinates");
+        }
+        return compile(
+          {
+            idempotencyKey: commandId,
+            operations: diagram.operations.map((op) => ({
+              ...op,
+              x: x + (op.x - diagram.bounds.x),
+              y: y + (op.y - diagram.bounds.y),
+            })),
+          },
+          current,
+        );
+      },
+    );
+    const bounds = result.importedBounds;
+    if (!bounds) throw new Error("Missing Mermaid import bounds");
+    publish(result);
+    return {
+      boardId: board,
+      revision: result.ack.revision,
+      diagramType: diagram.diagramType,
+      createdIds: result.ack.accepted,
+      bounds,
+      diagnostics: result.ack.diagnostics ?? [],
+    };
+  }
+
+  discardOrigin(
+    boardId: string,
+    origin: string,
+    options?: z.output<typeof discardOriginOptions>,
+    publish?: (commit: Commit) => void,
+  ) {
+    if (!originSchema.safeParse(origin).success) throw new HttpError(400, "Invalid origin");
+    const result = this.commit(boardId, "discard", crypto.randomUUID(), null, (scene) => {
+      if (options?.expectedRevision !== undefined && options.expectedRevision !== scene.revision) {
+        this.conflict(scene, "Board revision changed");
+      }
+      return scene.elements
+        .filter((el) => !el.isDeleted && originOf(el) === origin)
+        .map(
+          (el): Tombstone => ({
+            id: el.id,
+            version: nextVersion(el.version),
+            versionNonce: 0,
+            isDeleted: true,
+          }),
+        );
+    });
+    publish?.(result);
+    return {
+      boardId,
+      origin,
+      deletedIds: result.ack.accepted,
+      revision: result.ack.revision,
+      changed: result.changed,
+    };
   }
 
   restore(board: string, snapshot: string, expectedRevision: number, idempotencyKey: string) {

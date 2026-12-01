@@ -1,13 +1,19 @@
 # whiteboard-server
 
-David's personal self-hosted whiteboard server for **Excalidraw** and **AI agent workflows** — designed from day one as a clean, modular, MIT-licensed TypeScript monorepo so you can take and reuse whatever parts you need for your own application.
+Whiteboard Server is a self-hosted Excalidraw canvas that you and your AI agents can edit together. The canvas fills the window, and edits sync across browsers and agents in real time.
 
-## Why this project exists
+## What you can do
 
-- **Single lightweight container (~50–100 MB idle RSS):** Runs on Bun + Hono + `bun:sqlite` + native WebSockets. No headless browser or Electron daemon required for AI agents.
-- **Built for human + AI agent collaboration:** Coding agents read and edit persistent project boards directly over REST, CLI, or MCP while your browser stays in sync in real time.
-- **Modular by design:** Every layer — shared Excalidraw reconciliation & semantic DSL, sync server, web UI, MCP/CLI client, and offline `.tldr` importer — lives in its own cleanly bounded package.
-- **100% open & self-hosted:** MIT-licensed codebase built on `@excalidraw/excalidraw` (MIT), with externalized binary assets (zero Base64 bloat in SQLite or WebSocket frames).
+- **Hand off part of a board with Magic Pen.** Pin an asynchronous AI task to a selection, element, point, or board. A snapshot gives the agent visual context. Discard an agent's tagged result by origin in one reversible edit.
+- **Keep references on the canvas.** Use Moodboard reference frames to mark material that agents can find in board summaries. Save reusable elements in your personal, server-backed library and insert them from any connected browser.
+- **Edit boards from an agent or script.** Connect over Streamable HTTP at `/mcp`, use the stateless CLI and MCP stdio bridge, or call the REST API. Agents can turn Mermaid diagrams into editable board elements with the server-side `import_mermaid` tool.
+- **Bring existing drawings.** The standalone MIT importer reads `.tldr` and `.tldraw` files and imports them through the server API.
+
+Run the app and API in one container with Bun, SQLite, and WebSockets. Agents connect over HTTP and can work while the browser is closed. Follow the [deployment guide](docs/DEPLOYMENT.md) to start with Docker Compose, configure authentication, connect agents, and back up your boards.
+
+## Mermaid imports
+
+`import_mermaid` supports flowcharts (`flowchart` or `graph`) with node shapes, labeled edges, and single-level subgraphs. It also supports `sequenceDiagram` with participants, messages, and notes, and `classDiagram` with classes, members, and relationships. The importer skips styling and click directives in flowcharts and class diagrams.
 
 ## Modules
 
@@ -15,11 +21,11 @@ David's personal self-hosted whiteboard server for **Excalidraw** and **AI agent
 | --- | --- | --- |
 | `packages/shared` | 100% DOM-free Zod schemas, sync protocol, Excalidraw element reconciler, compact semantic agent DSL, typed HTTP client | Yes |
 | `packages/server` | Bun + Hono + `bun:sqlite` (WAL) server: REST API, WebSocket live sync, externalized asset store, Streamable HTTP MCP, comment threads, SSRF-safe feedback webhooks | Yes |
-| `packages/web` | React + Vite + `@excalidraw/excalidraw` frontend with real-time sync, project/board sidebar, comments, and "Send to Agent" feedback | Yes |
+| `packages/web` | React + Vite + `@excalidraw/excalidraw` frontend with real-time sync, a minimal canvas-first interface, Magic Pen tasks for AI agents, reference frames, and a personal server-backed library | Yes |
 | `packages/cli` | Thin stateless CLI + `mcp --stdio` subcommand over the server HTTP API (never touches SQLite directly) | Yes |
 | `packages/importer-tldraw` | Standalone MIT offline parser converting official `.tldr`/`.tldraw` files via the public server API | Yes |
 
-## Quick Start (Development)
+## Development
 
 Requires [Bun](https://bun.sh) `>= 1.3`.
 
@@ -33,11 +39,11 @@ For the Chromium sync and app checks, use the Playwright browser installed by
 Chromium executable.
 
 ```bash
-heavy-slot bun run --cwd packages/web build
-heavy-slot bun run verify:browser
+bun run --cwd packages/web build
+bun run verify:browser
 ```
 
-Architecture & contracts: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See the [architecture and contracts](docs/ARCHITECTURE.md) for sync, storage, and API behavior.
 
 ## Inspiration & Credits
 
@@ -52,4 +58,4 @@ This project is built on top of and inspired by great open-source work in the in
 
 ## License
 
-Project code is licensed under the [MIT License](LICENSE). Third-party dependencies follow a reviewed permissive allowlist (`MIT`, `Apache-2.0`, `BSD`, `ISC`, `CC0-1.0`, `Zlib`), documented in `THIRD_PARTY_NOTICES`.
+Project code uses the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES) for dependency and font licenses.

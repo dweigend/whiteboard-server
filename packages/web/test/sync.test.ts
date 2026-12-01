@@ -92,7 +92,6 @@ async function open() {
     ready() {},
     connected: ready.resolve,
     status() {},
-    revision() {},
     comment() {},
     missing() {},
     connectionError: ready.reject,

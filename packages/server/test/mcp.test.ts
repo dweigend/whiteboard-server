@@ -12,6 +12,7 @@ import {
   feedbackDelivery,
   feedbackDeliveryHistoryEntry,
   feedbackEnvelope,
+  importMermaidResult,
   originOf,
   project,
 } from "@whiteboard/shared";
@@ -167,6 +168,48 @@ test("HTTP MCP negotiates, advertises callable tool schemas, and applies the API
       arguments: { boardId: "default", limit: 0 },
     }),
   ).toMatchObject({ isError: true });
+});
+
+test("MCP list_library reads personal library items with filters and pagination", async () => {
+  const { client } = await fixture();
+  const { rpc, callTool } = await connect(client);
+  const initial = await rpc("tools/list");
+  expect(initial.tools).toContainEqual(
+    expect.objectContaining({ name: "list_library", annotations: { readOnlyHint: true } }),
+  );
+  const batch = await client.applyBoardOperations("default", {
+    baseRevision: 0,
+    idempotencyKey: "library-shape",
+    operations: [{ type: "box", id: "shape" }],
+  });
+  const item = await client.createLibraryItem({
+    name: "Example",
+    category: "Templates",
+    elements: batch.canonicalElements.filter((element) => !element.isDeleted),
+  });
+  const filters = { q: "EXAMPLE", category: "Templates", limit: 1 };
+  expect(await callTool("list_library", filters)).toEqual(await client.listLibrary(filters));
+  expect(await callTool("list_library", filters)).toEqual({
+    items: [item],
+    categories: ["Templates"],
+    total: 1,
+    nextOffset: null,
+  });
+  expect(await callTool("list_library", { ...filters, offset: 1 })).toEqual({
+    items: [],
+    categories: ["Templates"],
+    total: 1,
+    nextOffset: null,
+  });
+  const updated = await client.patchLibraryItem(item.id, { name: "Revised" });
+  expect(await callTool("list_library", {})).toMatchObject({ items: [updated] });
+  await client.deleteLibraryItem(item.id);
+  expect(await callTool("list_library", {})).toEqual({
+    items: [],
+    categories: [],
+    total: 0,
+    nextOffset: null,
+  });
 });
 
 test("MCP project, board, and comment changes are visible through REST", async () => {
@@ -470,4 +513,141 @@ test("CLI stdio answers a recoverable bridge error and exits successfully", asyn
     },
     { jsonrpc: "2.0", id: "ok", result: {} },
   ]);
+});
+
+test("MCP and CLI expose task metadata and reversible origin discard", async () => {
+  const { client, url } = await fixture();
+  const { rpc, callTool: call } = await connect(client);
+  const boardId = "default";
+  const { sha256: snapshotSha256 } = await client.uploadAsset(seedPng);
+  const task = boardComment.parse(
+    await call("add_comment", {
+      boardId,
+      body: "Trace",
+      kind: "ai_task",
+      snapshotSha256,
+    }),
+  );
+  expect(task).toMatchObject({ status: "open", snapshotSha256 });
+  const updated = boardComment.parse(
+    await call("update_comment", {
+      boardId,
+      commentId: task.id,
+      status: "working",
+    }),
+  );
+  expect(updated).toMatchObject({ kind: "ai_task", status: "working", snapshotSha256 });
+  expect(
+    await rpc("tools/call", {
+      name: "update_comment",
+      arguments: { boardId, commentId: task.id, status: "done", resolved: false },
+    }),
+  ).toMatchObject({ isError: true });
+  const filters = { kind: "ai_task", status: "working" } as const;
+  expect(await call("list_comments", { boardId, ...filters })).toEqual({ comments: [updated] });
+  expect(await client.listComments(boardId, filters)).toEqual([updated]);
+  expect(
+    await cli(url, "comments", "list", boardId, "--kind", "ai_task", "--status", "working"),
+  ).toEqual([updated]);
+  expect(await call("get_board_summary", { boardId })).toMatchObject({
+    aiTasks: { open: 0, working: 1, done: 0, failed: 0 },
+  });
+
+  await client.applyBoardOperations(boardId, {
+    baseRevision: 0,
+    idempotencyKey: "create-tagged",
+    operations: [{ type: "box", id: "shape", origin: "agent-variant" }],
+  });
+  const discard = { boardId, origin: "agent-variant" };
+  expect(
+    await rpc("tools/call", {
+      name: "discard_origin",
+      arguments: { ...discard, expectedRevision: 0 },
+    }),
+  ).toMatchObject({
+    isError: true,
+    content: [{ type: "text", text: expect.stringContaining('"currentRevision":1') }],
+  });
+  expect(await call("discard_origin", { ...discard, expectedRevision: 1 })).toEqual({
+    ...discard,
+    deletedIds: ["shape"],
+    revision: 2,
+    changed: true,
+  });
+  const noop = { ...discard, deletedIds: [], revision: 2, changed: false };
+  expect(await client.discardOrigin(boardId, discard.origin)).toEqual(noop);
+  expect(
+    await cli(url, "boards", "discard-origin", boardId, discard.origin, "--expected-revision", "2"),
+  ).toEqual(noop);
+});
+
+test("MCP imports Mermaid through the same revision and origin path as REST", async () => {
+  const { client } = await fixture();
+  const { rpc, callTool } = await connect(client);
+  const listing = await rpc("tools/list");
+  expect(listing.tools).toContainEqual(
+    expect.objectContaining({
+      name: "import_mermaid",
+      inputSchema: expect.objectContaining({
+        required: expect.arrayContaining(["boardId", "source"]),
+      }),
+    }),
+  );
+  const input = {
+    source: "sequenceDiagram\nAlice->>Bob: Hello",
+    expectedRevision: 0,
+    origin: "mcp",
+    idempotencyKey: "mermaid-mcp",
+  };
+  const result = importMermaidResult.parse(
+    await callTool("import_mermaid", { boardId: "default", ...input }),
+  );
+  expect(result).toMatchObject({ boardId: "default", diagramType: "sequenceDiagram", revision: 1 });
+  expect(await client.importMermaid("default", input)).toEqual(result);
+  expect((await client.getBoardElements("default", { origin: "mcp" })).total).toBe(
+    result.createdIds.length,
+  );
+  expect(
+    await rpc("tools/call", {
+      name: "import_mermaid",
+      arguments: { boardId: "default", source: "graph LR; A", expectedRevision: 0 },
+    }),
+  ).toMatchObject({
+    isError: true,
+    content: [expect.objectContaining({ text: expect.stringContaining('"status":409') })],
+  });
+});
+
+test("CLI imports Mermaid from both inline source and a file", async () => {
+  const { url, root, client } = await fixture();
+  const run = async (args: string[]) => {
+    const child = cliProcess(url, ["mermaid", "default", ...args]);
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    if (exit !== 0) throw new Error(stderr);
+    return importMermaidResult.parse(JSON.parse(stdout));
+  };
+  const result = await run([
+    "--source",
+    "graph LR; A --> B",
+    "--x",
+    "-30",
+    "--y",
+    "10",
+    "--origin",
+    "cli",
+    "--frame-title",
+    "CLI import",
+  ]);
+  expect(result.bounds).toMatchObject({ x: -30, y: 10 });
+  const elements = await client.getBoardElements("default", { origin: "cli" });
+  expect(elements.elements).toContainEqual(
+    expect.objectContaining({ type: "frame", name: "CLI import" }),
+  );
+  const file = join(root, "diagram.mmd");
+  await writeFile(file, "classDiagram\nclass Animal\nclass Dog\nAnimal <|-- Dog");
+  expect(await run(["--file", file])).toMatchObject({ diagramType: "classDiagram", revision: 2 });
 });

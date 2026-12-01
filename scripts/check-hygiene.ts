@@ -8,7 +8,16 @@ const FORBIDDEN_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   { name: "macOS home path", regex: /\/Users\/[a-z0-9_-]+\//i },
   { name: "tailnet hostname", regex: /\.tail[a-z0-9]+\.ts\.net/i },
 ];
-const FORBIDDEN_EXTENSIONS = [".tar.gz", ".tldr", ".tldraw", ".sqlite", ".sqlite-wal", ".local.md"];
+const FORBIDDEN_EXTENSIONS = [
+  ".tar.gz",
+  ".tldr",
+  ".tldraw",
+  ".sqlite",
+  ".sqlite-wal",
+  ".sqlite-shm",
+  ".local",
+  ".local.md",
+];
 
 const violations: string[] = [];
 
@@ -22,7 +31,8 @@ function walk(dir: string): void {
       walk(full);
       continue;
     }
-    if (FORBIDDEN_EXTENSIONS.some((ext) => rel.endsWith(ext))) {
+    const dotenv = entry === ".env" || (entry.startsWith(".env.") && entry !== ".env.example");
+    if (dotenv || FORBIDDEN_EXTENSIONS.some((ext) => rel.endsWith(ext))) {
       violations.push(`Forbidden file in public repo: ${rel}`);
       continue;
     }

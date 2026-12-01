@@ -11,10 +11,7 @@ const allowed = new Set([
   "Zlib",
   "0BSD",
 ]);
-const reviewed = new Map([
-  ["fuzzy@0.1.3", { file: "LICENSE-MIT", license: "MIT" }],
-  ["khroma@2.1.0", { file: "license", license: "MIT" }],
-]);
+const reviewed = new Map([["fuzzy@0.1.3", { file: "LICENSE-MIT", license: "MIT" }]]);
 
 function isAllowedExpression(expression: string): boolean {
   const tokens = expression.match(/[^\s()]+|[()]/g) ?? [];
@@ -115,8 +112,11 @@ function checkModules(directory: string) {
 
 if (!existsSync("node_modules")) throw new Error("Run bun install before checking licenses");
 checkModules("node_modules");
-for (const workspace of readdirSync("packages"))
-  checkModules(resolve("packages", workspace, "node_modules"));
+for (const workspace of readdirSync("packages")) {
+  const path = resolve("packages", workspace);
+  checkPackage(path);
+  checkModules(join(path, "node_modules"));
+}
 if (violations.length) {
   console.error(violations.join("\n"));
   process.exitCode = 1;

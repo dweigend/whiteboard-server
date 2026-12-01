@@ -1,26 +1,20 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import { BoardView, type Panel } from "./board-view";
-import type { Editor } from "./canvas";
+import { BoardView } from "./board-view";
+import type { Editor, Theme } from "./canvas";
+import { outbox } from "./outbox";
 import { useBoardRoute } from "./route";
 import { Sidebar } from "./sidebar";
 import { RequestError, post, request } from "./sync";
-import { Dialog, ReportContext, message, useStored } from "./ui";
+import { Dialog, ReportContext, message, useEscape, useStored } from "./ui";
 import { useWorkspace } from "./workspace";
-
-// Below this width, side panels cover the canvas instead of resizing it.
-const compact = matchMedia("(max-width: 1099px)");
-// Excalidraw needs 730px for its desktop layout. Both panels fit beside that from here on.
-const roomy = matchMedia("(min-width: 1370px)");
-const isCompact = () => compact.matches;
 
 export function App() {
   const [locked, setLocked] = useState(false);
   const [session, setSession] = useState(0);
   const [switching, setSwitching] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState<(leave: boolean) => void>();
-  const [savedSidebar, setSavedSidebar] = useStored("sidebar", false);
-  const [sidebarOpen, setSidebarOpen] = useState(savedSidebar && !isCompact());
-  const [panel, setPanel] = useState<Panel>();
+  const [boardsOpen, setBoardsOpen] = useState(false);
+  const [theme, setTheme] = useStored<Theme>("theme", "light");
   const editor = useRef<Editor | undefined>(undefined);
   const signedOut = useRef(false);
 
@@ -59,37 +53,32 @@ export function App() {
   const [boardId, changeBoard] = useBoardRoute(leave);
 
   useEffect(() => {
-    const onChange = () => {
-      if (!roomy.matches && panel) setSidebarOpen(false);
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    // Board edits have their own warning. Tasks that aren't saved yet need one too.
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!outbox.get().length) return;
+      event.preventDefault();
+      event.returnValue = "";
     };
-    roomy.addEventListener("change", onChange);
-    return () => roomy.removeEventListener("change", onChange);
-  }, [panel]);
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, []);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new session reloads the workspace
   useEffect(() => {
     if (session) void refresh();
   }, [session]);
 
-  function toggleSidebar() {
-    const open = !sidebarOpen;
-    setSidebarOpen(open);
-    if (!isCompact()) setSavedSidebar(open);
-    if (!open) return;
-    if (!roomy.matches) setPanel(undefined);
-    void refresh();
+  function toggleBoards() {
+    setBoardsOpen(!boardsOpen);
+    if (!boardsOpen) void refresh();
   }
+  const closeBoards = useCallback(() => setBoardsOpen(false), []);
 
-  function showPanel(next: Panel | undefined) {
-    setPanel(next);
-    if (next && !roomy.matches) setSidebarOpen(false);
-  }
-
-  async function openBoard(id: string, force = false) {
-    const opened = await changeBoard(id, force);
-    if (opened && isCompact()) setSidebarOpen(false);
-    return opened;
-  }
+  useEscape(boardsOpen, closeBoards);
 
   // Searching replaces `refresh`. The sync handlers need a callback that never changes.
   const latestRefresh = useRef(refresh);
@@ -105,13 +94,6 @@ export function App() {
   return (
     <ReportContext value={report}>
       <main className="shell" inert={locked}>
-        <Sidebar
-          hidden={!sidebarOpen}
-          workspace={workspace}
-          boardId={boardId}
-          onOpen={openBoard}
-          onClose={() => isCompact() && setSidebarOpen(false)}
-        />
         <div className="board-frame" inert={switching}>
           <BoardView
             key={boardId}
@@ -119,16 +101,23 @@ export function App() {
             workspace={workspace.data}
             session={session}
             locked={locked}
-            sidebarOpen={sidebarOpen}
-            panel={panel}
-            isCompact={isCompact}
-            onSidebar={toggleSidebar}
-            onPanel={showPanel}
+            theme={theme}
+            boardsOpen={boardsOpen}
+            onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+            onBoards={toggleBoards}
+            onCloseBoards={closeBoards}
             onEditor={setEditor}
             onMissing={onMissing}
-            onOpenDefault={() => openBoard("default", true)}
+            onOpenDefault={() => changeBoard("default", true)}
           />
         </div>
+        <Sidebar
+          hidden={!boardsOpen}
+          workspace={workspace}
+          boardId={boardId}
+          onOpen={changeBoard}
+          onClose={closeBoards}
+        />
       </main>
       {confirmLeave && (
         <Dialog title="Leave without saving?" onClose={() => confirmLeave(false)}>

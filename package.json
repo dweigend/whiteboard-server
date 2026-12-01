@@ -22,6 +22,6 @@
     "typescript": "5.8.3"
   },
   "overrides": {
-    "delaunator": "4.0.1"
+    "@excalidraw/mermaid-to-excalidraw": "file:packages/web/vendor/disabled-mermaid"
   }
 }

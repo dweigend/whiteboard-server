@@ -29,20 +29,14 @@ test("bundled notices require a nonempty local or version-matched upstream text"
 test("packages embedded in prebuilt bundles need a reviewed notice", () => {
   const embedded = embeddedPackages(
     [
-      "// ../../node_modules/.pnpm/langium@4.2.1/node_modules/langium/lib/index.js",
-      "// ../../node_modules/.pnpm/@chevrotain+gast@11.1.2/node_modules/@chevrotain/gast/lib/api.js",
-      "// ../../node_modules/.pnpm/chevrotain-allstar@0.3.1_chevrotain@11.1.2/node_modules/chevrotain-allstar/lib/atn.js",
+      "// ../../node_modules/.pnpm/fastdom@1.0.12/node_modules/fastdom/fastdom.js",
+      "// ../../node_modules/.pnpm/@radix-ui+react-arrow@1.1.2_react@19.1.1/node_modules/@radix-ui/react-arrow/dist/index.js",
       'const path = "node_modules/.pnpm/ignored@1.0.0/node_modules/ignored/index.js";',
     ].join("\n"),
   );
-  expect([...embedded]).toEqual([
-    "langium 4.2.1",
-    "@chevrotain/gast 11.1.2",
-    "chevrotain-allstar 0.3.1",
-  ]);
+  expect([...embedded]).toEqual(["fastdom 1.0.12", "@radix-ui/react-arrow 1.1.2"]);
   for (const label of embedded) expect(reviewedNotice(label)).not.toBe("");
-  expect(reviewedNotice("langium 4.2.1")).toContain("TypeFox");
-  expect(() => reviewedNotice("langium 4.2.2")).toThrow("Missing notice");
+  expect(() => reviewedNotice("fastdom 1.0.13")).toThrow("Missing notice");
 });
 
 test("root and web build share complete font-subsetting WASM notices", () => {

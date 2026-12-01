@@ -2,15 +2,22 @@ import { z } from "zod";
 import {
   agentBatchInput,
   boardFilters,
+  commentFilters,
   createBoard,
   createProject,
+  discardOriginOptions,
   elementFilters,
   hasValidCommentAnchor,
+  hasValidCommentReopen,
   id,
+  importMermaidRequest,
+  libraryFilters,
   nestedCommentInput,
+  origin,
   patchCommentInput,
   sha256,
   validateAgentBatch,
+  validateCommentPatch,
 } from "./index";
 
 const boardId = { boardId: id };
@@ -27,6 +34,13 @@ export const mcpTools = {
     "List boards, optionally filtered by project, archive status, or name.",
     boardFilters,
   ),
+  list_library: {
+    ...tool(
+      "List personal library items, optionally filtered by search or category.",
+      libraryFilters,
+    ),
+    annotations: { readOnlyHint: true },
+  },
   create_board: tool("Create a board.", createBoard),
   get_board_summary: tool(
     "Get the board revision, bounds, counts, frames, and text.",
@@ -40,24 +54,28 @@ export const mcpTools = {
     "Apply an idempotent batch. Supply baseRevision or expectedVersion on every operation (0 for new IDs). Without baseRevision, updating a container’s text also requires expectedTextVersion for its bound label. Image operations use the uploaded asset SHA-256 as fileId.",
     agentBatchInput.extend(boardId).superRefine(validateAgentBatch),
   ),
+  import_mermaid: tool(
+    "Import editable Mermaid flowcharts (shapes, labeled edges, and single-level subgraphs), sequence diagrams (participants, messages, and notes), or class diagrams (classes, members, and relationships). Styling and click directives in flowcharts and class diagrams are ignored.",
+    importMermaidRequest.extend(boardId),
+  ),
+  discard_origin: tool(
+    "Delete live elements tagged with an origin in one reversible board edit.",
+    discardOriginOptions.extend({ ...boardId, origin }),
+  ),
   list_comments: tool(
-    "List board comments, optionally filtered by resolution.",
-    z.object({ ...boardId, resolved: z.boolean().optional() }).strict(),
+    "List board comments, optionally filtered by kind, status, or resolution.",
+    commentFilters.extend(boardId),
   ),
   add_comment: tool(
-    "Create a comment or reply to a thread.",
+    "Create a comment or reply to a thread. Supports board-scoped idempotencyKey replay and atomic parentId + reopen (reopens done or failed tasks).",
     nestedCommentInput
       .extend(boardId)
-      .refine(hasValidCommentAnchor, "Replies inherit the thread anchor"),
+      .refine(hasValidCommentAnchor, "Replies inherit the thread anchor")
+      .refine(hasValidCommentReopen, "Reopening requires parentId"),
   ),
   update_comment: tool(
-    "Edit a comment body or resolve or reopen its thread.",
-    patchCommentInput
-      .extend(commentId)
-      .refine(
-        ({ body, resolved }) => body !== undefined || resolved !== undefined,
-        "Provide a change",
-      ),
+    "Edit a comment, update an AI task status or snapshot, or resolve or reopen a thread.",
+    patchCommentInput.extend(commentId).superRefine(validateCommentPatch),
   ),
   delete_comment: tool("Delete a board comment.", z.object(commentId).strict()),
   list_feedback_deliveries: tool(

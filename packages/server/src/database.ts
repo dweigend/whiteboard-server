@@ -104,6 +104,55 @@ const migrations = [
   CREATE UNIQUE INDEX feedback_idempotency ON feedback_deliveries(board_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
   `,
+  `
+  CREATE TABLE library_items (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
+    elements_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE library_asset_refs (
+    library_item_id TEXT NOT NULL REFERENCES library_items(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL REFERENCES assets(sha256), PRIMARY KEY (library_item_id, sha256)
+  );
+  CREATE INDEX library_asset_reachability ON library_asset_refs(sha256);
+  `,
+  (db: Database) => {
+    const columns = new Set(
+      db
+        .query<{ name: string }, []>("PRAGMA table_info(board_comments)")
+        .all()
+        .map(({ name }) => name),
+    );
+    if (!columns.has("kind")) {
+      db.exec(
+        "ALTER TABLE board_comments ADD COLUMN kind TEXT NOT NULL DEFAULT 'note' CHECK (kind IN ('note', 'ai_task'))",
+      );
+    }
+    if (!columns.has("status")) {
+      db.exec(
+        "ALTER TABLE board_comments ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'working', 'done', 'failed'))",
+      );
+    }
+    if (!columns.has("snapshot_sha256")) {
+      db.exec(
+        "ALTER TABLE board_comments ADD COLUMN snapshot_sha256 TEXT REFERENCES assets(sha256)",
+      );
+    }
+    if (!columns.has("resolved_at")) {
+      db.exec("ALTER TABLE board_comments ADD COLUMN resolved_at INTEGER");
+    }
+    db.exec(`
+      UPDATE board_comments SET status = 'done', resolved = 1,
+        resolved_at = coalesce(resolved_at, updated_at)
+      WHERE resolved_at IS NOT NULL OR resolved = 1 OR status = 'done';
+      CREATE INDEX IF NOT EXISTS board_comment_snapshots ON board_comments(snapshot_sha256)
+        WHERE snapshot_sha256 IS NOT NULL;
+    `);
+  },
+  `
+  ALTER TABLE board_comments ADD COLUMN idempotency_key TEXT;
+  CREATE UNIQUE INDEX board_comment_idempotency ON board_comments(board_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+  `,
 ];
 
 export function lockDataDirectory(directory: string) {
@@ -134,9 +183,10 @@ export function openDatabase(directory: string) {
     if (applied.some(({ version }) => version > migrations.length)) {
       throw new Error("Database schema is newer than this server");
     }
-    for (const [index, sql] of migrations.entries()) {
+    for (const [index, migrate] of migrations.entries()) {
       if (applied.some(({ version }) => version === index + 1)) continue;
-      db.exec(sql);
+      if (typeof migrate === "string") db.exec(migrate);
+      else migrate(db);
       db.run("INSERT INTO schema_migrations VALUES (?)", [index + 1]);
     }
   })();

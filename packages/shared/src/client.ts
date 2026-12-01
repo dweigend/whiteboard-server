@@ -9,15 +9,26 @@ import {
   boardFilters,
   boardMetadata,
   boardSummary,
+  commentFilters,
   createBoard,
   createComment,
+  createLibraryItem,
   createProject,
+  discardOriginOptions,
+  discardOriginResult,
   elementFilters,
   feedbackDelivery,
   httpUrl,
   id,
+  importMermaidRequest,
+  importMermaidResult,
+  libraryFilters,
+  libraryItem,
+  libraryListResponse,
+  origin,
   patchBoard,
   patchComment,
+  patchLibraryItem,
   patchProject,
   project,
   restoreBatch,
@@ -131,6 +142,27 @@ export class WhiteboardClient {
     await this.request(`/api/projects/${id.parse(projectId)}${query({ force })}`, "DELETE");
   }
 
+  listLibrary(filters: z.input<typeof libraryFilters> = {}) {
+    return this.json(`/api/library${query(libraryFilters.parse(filters))}`, libraryListResponse);
+  }
+
+  createLibraryItem(input: z.input<typeof createLibraryItem>) {
+    return this.json("/api/library", libraryItem, "POST", createLibraryItem.parse(input));
+  }
+
+  patchLibraryItem(itemId: string, input: z.input<typeof patchLibraryItem>) {
+    return this.json(
+      `/api/library/${id.parse(itemId)}`,
+      libraryItem,
+      "PATCH",
+      patchLibraryItem.parse(input),
+    );
+  }
+
+  async deleteLibraryItem(itemId: string) {
+    await this.request(`/api/library/${id.parse(itemId)}`, "DELETE");
+  }
+
   listBoards(filters: z.input<typeof boardFilters> = {}) {
     return this.json(`/api/boards${query(boardFilters.parse(filters))}`, boardMetadata.array());
   }
@@ -176,6 +208,15 @@ export class WhiteboardClient {
     );
   }
 
+  importMermaid(boardId: string, payload: z.input<typeof importMermaidRequest>) {
+    return this.json(
+      `/api/boards/${id.parse(boardId)}/mermaid`,
+      importMermaidResult,
+      "POST",
+      importMermaidRequest.parse(payload),
+    );
+  }
+
   listSnapshots(boardId: string) {
     return this.json(`/api/boards/${id.parse(boardId)}/snapshots`, snapshotMetadata.array());
   }
@@ -189,9 +230,20 @@ export class WhiteboardClient {
     );
   }
 
-  listComments(boardId: string, resolved?: boolean) {
+  discardOrigin(boardId: string, value: string, options?: z.input<typeof discardOriginOptions>) {
     return this.json(
-      `/api/boards/${id.parse(boardId)}/comments${query({ resolved })}`,
+      `/api/boards/${id.parse(boardId)}/origins/${origin.parse(value)}${query(discardOriginOptions.parse(options ?? {}))}`,
+      discardOriginResult,
+      "DELETE",
+    );
+  }
+
+  listComments(boardId: string, filters?: boolean | z.input<typeof commentFilters>) {
+    const input = commentFilters.parse(
+      typeof filters === "boolean" ? { resolved: filters } : (filters ?? {}),
+    );
+    return this.json(
+      `/api/boards/${id.parse(boardId)}/comments${query(input)}`,
       boardComment.array(),
     );
   }

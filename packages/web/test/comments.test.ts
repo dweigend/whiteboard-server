@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import type { BoardComment, CommentEvent } from "@whiteboard/shared";
-import { CommentFeed, groupThreads } from "../src/comments";
+import {
+  CommentFeed,
+  OPERATOR,
+  authorName,
+  groupPins,
+  isPending,
+  queueOrder,
+} from "../src/comments";
 
 function comment(id: string, changes: Partial<BoardComment> = {}): BoardComment {
   return {
@@ -96,15 +103,58 @@ test("only the latest load is published, and a failed load can be retried", asyn
   expect(ids()).toEqual(["third"]);
 });
 
-test("threads are numbered by creation and listed newest first", () => {
-  const threads = groupThreads([
+test("each thread becomes one pin, newest first, with its replies in order", () => {
+  const pins = groupPins([
+    comment("second reply", { threadId: "a", createdAt: 5 }),
     comment("reply", { threadId: "a", createdAt: 3 }),
-    comment("b", { createdAt: 2 }),
+    comment("b", { createdAt: 2, resolved: true }),
+    comment("a", { createdAt: 1, kind: "ai_task", status: "working", snapshotSha256: "hash" }),
+  ]);
+  expect(pins.map(({ id, kind, status }) => [id, kind, status])).toEqual([
+    ["b", "note", "done"],
+    ["a", "ai_task", "working"],
+  ]);
+  expect(pins[1]?.snapshotSha256).toBe("hash");
+  expect(pins[1]?.replies.map(({ id }) => id)).toEqual(["reply", "second reply"]);
+});
+
+test("a task keeps its status when the first comment of its thread is not the task", () => {
+  const [pin] = groupPins([
     comment("a", { createdAt: 1 }),
+    comment("task", { threadId: "a", createdAt: 2, kind: "ai_task", status: "failed" }),
   ]);
-  expect(threads.map(({ threadId, number }) => [threadId, number])).toEqual([
-    ["b", 2],
-    ["a", 1],
+  expect([pin?.id, pin?.threadId, pin?.status]).toEqual(["task", "a", "failed"]);
+  expect(pin?.replies.map(({ id }) => id)).toEqual(["a"]);
+  // The first comment was deleted, but its replies remain.
+  expect(groupPins([comment("reply", { threadId: "gone" })])[0]?.threadId).toBe("gone");
+});
+
+test("the queue lists tasks as agents get to them, then notes and finished work", () => {
+  const pins = groupPins([
+    comment("old done", { createdAt: 1, kind: "ai_task", status: "done", resolved: true }),
+    comment("first", { createdAt: 2, kind: "ai_task", status: "open" }),
+    comment("note", { createdAt: 3 }),
+    comment("failed", { createdAt: 4, kind: "ai_task", status: "failed" }),
+    comment("second", { createdAt: 5, kind: "ai_task", status: "open" }),
+    comment("active", { createdAt: 6, kind: "ai_task", status: "working" }),
+    comment("new done", { createdAt: 7, kind: "ai_task", status: "done", resolved: true }),
   ]);
-  expect(threads[1]?.comments.map(({ id }) => id)).toEqual(["a", "reply"]);
+  expect(queueOrder(pins).map(({ id }) => id)).toEqual([
+    "active",
+    "first",
+    "second",
+    "failed",
+    "note",
+    "new done",
+    "old done",
+  ]);
+  expect(pins.filter(isPending).map(({ id }) => id)).toEqual(["active", "second", "first"]);
+});
+
+test("agents never look like the operator", () => {
+  expect(authorName({ author: OPERATOR })).toBe("You");
+  // Earlier versions marked what the operator wrote in the same way.
+  expect(authorName({ author: "Operator (agent chat)" })).toBe("You");
+  expect(authorName({ author: "Drawing agent" })).toBe("Drawing agent");
+  expect(authorName({ author: "Operator" })).toBe("Agent");
 });

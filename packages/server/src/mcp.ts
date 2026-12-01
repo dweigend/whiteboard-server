@@ -21,9 +21,9 @@ type ToolHandlers = {
 };
 
 const versions = ["2025-11-25", "2025-06-18"] as const;
-const tools = Object.entries(mcpTools).map(([name, { description, input }]) => ({
+const tools = Object.entries(mcpTools).map(([name, { input, ...descriptor }]) => ({
   name,
-  description,
+  ...descriptor,
   inputSchema: createSchema(input, { schemaType: "input" }).schema,
 }));
 

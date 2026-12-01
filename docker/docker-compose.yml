@@ -7,7 +7,15 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
-      WHITEBOARD_API_TOKEN: ${WHITEBOARD_API_TOKEN:?Set WHITEBOARD_API_TOKEN}
+      AUTH_MODE: ${AUTH_MODE:-token}
+      WHITEBOARD_API_TOKEN:
+      TRUSTED_PROXY_IPS:
+      ALLOWED_PROXY_USERS:
+      ALLOWED_HOSTS:
+      ALLOWED_ORIGINS:
+      COOKIE_SECURE:
+      PUBLIC_BASE_URL:
+      FEEDBACK_TARGETS_JSON:
     volumes:
       - whiteboard-data:/data
 volumes:

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
 import {
-  type BoardComment,
+  type CanonicalBoardComment,
   type FeedbackDelivery,
   type FeedbackEnvelope,
   type FeedbackTargetConfig,
@@ -14,7 +14,7 @@ import {
 } from "@whiteboard/shared";
 import type { z } from "zod";
 import type { Assets } from "./assets";
-import type { Boards } from "./boards";
+import { type Boards, summarizeReferenceFrames } from "./boards";
 import type { Comments } from "./comments";
 import { HttpError } from "./errors";
 
@@ -87,7 +87,7 @@ function selectedBounds(elements: Scene["elements"], selectedIds: readonly strin
   return contentBounds(elements.filter((el) => selected.has(el.id)));
 }
 
-function threads(comments: BoardComment[]): FeedbackEnvelope["comments"] {
+function threads(comments: CanonicalBoardComment[]): FeedbackEnvelope["comments"] {
   const groups = new Map<string, FeedbackEnvelope["comments"][number]>();
   for (const comment of comments) {
     const { threadId, anchor, orphaned, resolved } = comment;
@@ -237,6 +237,7 @@ export class Feedback {
       },
       ...summarize(scene),
       comments: threads(this.comments.list(scene.id)),
+      referenceFrames: summarizeReferenceFrames(scene.elements),
       pngSha256,
       screenshotScope,
       screenshotUrl: pngSha256 ? this.publicUrl(`api/assets/${pngSha256}`) : null,

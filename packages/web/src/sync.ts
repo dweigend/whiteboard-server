@@ -73,7 +73,6 @@ export type SyncHandlers = {
   ready: () => void;
   connected: () => void;
   status: (status: Status) => void;
-  revision: (revision: number) => void;
   comment: (event: CommentEvent) => void;
   /** The board does not exist, or was deleted while open. */
   missing: () => void;
@@ -117,11 +116,6 @@ export class BoardSync {
   /** The latest server revision that was applied to the board. */
   get revision() {
     return this.currentRevision;
-  }
-
-  private set revision(revision: number) {
-    this.currentRevision = revision;
-    this.on.revision(revision);
   }
 
   async start() {
@@ -201,6 +195,11 @@ export class BoardSync {
 
   get hasDeferred() {
     return !this.stopped && this.deferred.size > 0;
+  }
+
+  /** Whether the server has this element, so that other records can refer to it. */
+  stores(id: string) {
+    return this.canonical.get(id)?.isDeleted === false;
   }
 
   /** Loads the latest board. Does nothing while disconnected, because reconnecting does it too. */
@@ -350,7 +349,7 @@ export class BoardSync {
     const board = scene.parse(await (await request(this.url)).json());
     if (this.stopped) return;
     this.capture();
-    this.revision = board.revision;
+    this.currentRevision = board.revision;
     this.canonical = new Map([...board.elements, ...board.tombstones].map((el) => [el.id, el]));
     this.rebasePendingRestores();
     if (accepted) this.discardFlight(accepted);
@@ -395,7 +394,7 @@ export class BoardSync {
             return;
           }
           this.capture();
-          this.revision = event.revision;
+          this.currentRevision = event.revision;
           this.update(event.elements);
         } else if (event.type === "sync_required") {
           if (event.batchId && this.flight?.batch.batchId === event.batchId)
@@ -543,7 +542,7 @@ export class BoardSync {
       if (this.stopped) return;
     } else {
       if (response.revision >= this.revision) {
-        this.revision = response.revision;
+        this.currentRevision = response.revision;
         for (const el of response.canonicalElements) this.canonical.set(el.id, el);
         this.rebasePendingRestores();
       }

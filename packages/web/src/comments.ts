@@ -1,10 +1,27 @@
 import type { BoardComment, CommentEvent } from "@whiteboard/shared";
 
-export type Thread = Pick<BoardComment, "threadId" | "anchor" | "orphaned" | "resolved"> & {
-  /** Position in creation order. Canvas pins and the panel share this number. */
-  number: number;
-  comments: BoardComment[];
+export type TaskStatus = "open" | "working" | "done" | "failed";
+
+/** One thread. Its main comment holds the prompt and the status, and the others are replies. */
+export type Pin = Pick<BoardComment, "id" | "threadId" | "anchor" | "orphaned" | "body"> & {
+  kind: "ai_task" | "note";
+  status: TaskStatus;
+  snapshotSha256: string | null;
+  createdAt: number;
+  replies: BoardComment[];
 };
+
+/** Marks what the operator writes. Agents that don't give a name become "Operator" too. */
+export const OPERATOR = "Operator (canvas)";
+
+export const isOperator = ({ author }: Pick<BoardComment, "author">) =>
+  author.startsWith("Operator (");
+
+export const authorName = (comment: Pick<BoardComment, "author">) =>
+  isOperator(comment) ? "You" : comment.author === "Operator" ? "Agent" : comment.author;
+
+export const isPending = ({ kind, status }: Pick<Pin, "kind" | "status">) =>
+  kind === "ai_task" && (status === "open" || status === "working");
 
 /**
  * Combines snapshots with live events. Events that arrive while a snapshot is
@@ -58,18 +75,43 @@ export class CommentFeed {
   }
 }
 
-/** Groups comments by thread, newest thread first and oldest comment first. */
-export function groupThreads(comments: readonly BoardComment[]): Thread[] {
-  const threads = new Map<string, Thread>();
+/** Groups comments into pins, newest pin first and oldest reply first. */
+export function groupPins(comments: readonly BoardComment[]): Pin[] {
+  const threads = new Map<string, BoardComment[]>();
   for (const comment of [...comments].sort((a, b) => a.createdAt - b.createdAt)) {
-    const { threadId, anchor, orphaned, resolved } = comment;
-    const thread = threads.get(threadId);
-    if (thread) {
-      thread.comments.push(comment);
-    } else {
-      const number = threads.size + 1;
-      threads.set(threadId, { threadId, anchor, orphaned, resolved, number, comments: [comment] });
-    }
+    const thread = threads.get(comment.threadId);
+    if (thread) thread.push(comment);
+    else threads.set(comment.threadId, [comment]);
   }
-  return [...threads.values()].reverse();
+  const pins: Pin[] = [];
+  for (const thread of threads.values()) {
+    // A thread can outlive its first comment. Any task in it still needs a visible status.
+    const main = thread.find(({ kind }) => kind === "ai_task") ?? thread[0];
+    if (!main) continue;
+    const { id, threadId, anchor, orphaned, body, resolved, createdAt } = main;
+    pins.push({
+      id,
+      threadId,
+      anchor,
+      orphaned,
+      body,
+      createdAt,
+      kind: main.kind ?? "note",
+      status: main.status ?? (resolved ? "done" : "open"),
+      snapshotSha256: main.snapshotSha256 ?? null,
+      replies: thread.filter((comment) => comment !== main),
+    });
+  }
+  return pins.reverse();
+}
+
+/** Tasks in the order in which agents get to them, then what is left to read. */
+export function queueOrder(pins: readonly Pin[]): Pin[] {
+  const rank = ({ kind, status }: Pin) =>
+    status === "done" ? 4 : kind === "note" ? 3 : ["working", "open", "failed"].indexOf(status);
+  return [...pins].sort((a, b) => {
+    const order = rank(a) - rank(b);
+    if (order) return order;
+    return a.status === "done" ? b.createdAt - a.createdAt : a.createdAt - b.createdAt;
+  });
 }

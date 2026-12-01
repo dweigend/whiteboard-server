@@ -16,3 +16,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run verify
       - run: bun run --cwd packages/web build
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f docker/Dockerfile .

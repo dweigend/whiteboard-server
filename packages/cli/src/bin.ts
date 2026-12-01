@@ -6,6 +6,7 @@ import {
   createBoard,
   createComment,
   createProject,
+  discardOriginQuery,
   elementFilters,
   listCommentsQuery,
   patchComment,
@@ -25,7 +26,9 @@ const usage = `Usage: whiteboard [--url URL] [--token TOKEN] <command>
   boards apply <boardId> --json <batch>
   boards snapshots <boardId>
   boards restore <boardId> <snapshotId> --json <input>
-  comments list <boardId> [--resolved true|false]
+  boards discard-origin <boardId> <origin> [--expected-revision REVISION]
+  mermaid <boardId> [--file path | --source text] [--x N] [--y N] [--origin ID] [--frame-title TITLE]
+  comments list <boardId> [--resolved true|false] [--kind note|ai_task] [--status open|working|done|failed]
   comments add <boardId> --json <input>
   comments update <boardId> <commentId> --json <input>
   comments delete <boardId> <commentId>
@@ -43,6 +46,15 @@ const options = {
   token: { type: "string" },
   json: { type: "string" },
   resolved: { type: "string" },
+  kind: { type: "string" },
+  status: { type: "string" },
+  "expected-revision": { type: "string" },
+  file: { type: "string" },
+  source: { type: "string" },
+  x: { type: "string" },
+  y: { type: "string" },
+  origin: { type: "string" },
+  "frame-title": { type: "string" },
   out: { type: "string" },
   stdio: { type: "boolean" },
   help: { type: "boolean", short: "h" },
@@ -61,8 +73,24 @@ async function jsonInput<T>(schema: { parse(value: unknown): T }, source: string
 }
 
 async function run(args: string[]) {
+  // parseArgs treats separate negative numbers as ambiguous option arguments.
+  const normalized: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index] ?? "";
+    const next = args[index + 1];
+    if (
+      (arg === "--x" || arg === "--y") &&
+      next?.startsWith("-") &&
+      Number.isFinite(Number(next))
+    ) {
+      normalized.push(`${arg}=${next}`);
+      index++;
+    } else {
+      normalized.push(arg);
+    }
+  }
   const { values, positionals, tokens } = parseArgs({
-    args,
+    args: normalized,
     options,
     allowPositionals: true,
     tokens: true,
@@ -96,6 +124,32 @@ async function run(args: string[]) {
     const value = values[option];
     if (!value) throw new Error(`--${option} is required`);
     return value;
+  }
+
+  if (positionals[0] === "mermaid") {
+    validate(2, "file", "source", "x", "y", "origin", "frame-title");
+    const { file, source } = values;
+    if ((file === undefined) === (source === undefined)) {
+      throw new Error("Specify exactly one of --file or --source");
+    }
+    function coordinate(axis: "x" | "y") {
+      const value = values[axis];
+      if (value === undefined) return undefined;
+      if (!value.trim() || !Number.isFinite(Number(value))) {
+        throw new Error(`--${axis} must be a finite number`);
+      }
+      return Number(value);
+    }
+    const input = {
+      x: coordinate("x"),
+      y: coordinate("y"),
+      origin: values.origin,
+      frameTitle: values["frame-title"],
+    };
+    return client.importMermaid(positionals[1] ?? "", {
+      ...input,
+      source: file === undefined ? (source ?? "") : await Bun.file(file).text(),
+    });
   }
 
   const [group, action, first = "", second = ""] = positionals;
@@ -136,11 +190,24 @@ async function run(args: string[]) {
     case "boards restore":
       validate(4, "json");
       return client.restoreSnapshot(first, second, await jsonInput(restoreBatch, required("json")));
+    case "boards discard-origin":
+      validate(4, "expected-revision");
+      return client.discardOrigin(
+        first,
+        second,
+        discardOriginQuery.parse({
+          expectedRevision: values["expected-revision"],
+        }),
+      );
     case "comments list":
-      validate(3, "resolved");
+      validate(3, "resolved", "kind", "status");
       return client.listComments(
         first,
-        listCommentsQuery.parse({ resolved: values.resolved }).resolved,
+        listCommentsQuery.parse({
+          resolved: values.resolved,
+          kind: values.kind,
+          status: values.status,
+        }),
       );
     case "comments add":
       validate(3, "json");

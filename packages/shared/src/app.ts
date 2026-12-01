@@ -1,5 +1,17 @@
 import { z } from "zod";
-import { bounds, counter, elementType, id, sha256 } from "./primitives";
+import {
+  bounds,
+  counter,
+  elementType,
+  id,
+  noInlineBase64,
+  origin,
+  referenceFrameMeta,
+  sha256,
+} from "./primitives";
+
+export const LIBRARY_ITEM_LIMIT = 2 * 1024 * 1024;
+export const LIBRARY_PAGE_LIMIT = 4 * 1024 * 1024;
 
 const name = z.string().trim().min(1).max(128);
 const description = z.string().max(4096);
@@ -79,7 +91,7 @@ export const elementFilters = z
   .object({
     type: elementType.optional(),
     frameId: id.optional(),
-    origin: id.optional(),
+    origin: origin.optional(),
     ids: z.array(id).min(1).optional(),
     limit: elementPageLimit.default(100),
     cursor: counter.default(0),
@@ -94,6 +106,28 @@ export const listBoardElementsQuery = elementFilters.extend({
   limit: numericQuery.pipe(elementPageLimit).default("100"),
   cursor: numericQuery.default("0"),
 });
+export const discardOriginOptions = z.object({ expectedRevision: counter.optional() }).strict();
+export const discardOriginQuery = discardOriginOptions.extend({
+  expectedRevision: numericQuery.optional(),
+});
+export const discardOriginResult = z.object({
+  boardId: id,
+  origin,
+  deletedIds: z.array(id),
+  revision: counter,
+  changed: z.boolean(),
+});
+
+const referenceFrame = referenceFrameMeta.extend({
+  id,
+  name: z.string().nullable(),
+  label: referenceFrameMeta.shape.label.unwrap().nullable(),
+  bounds,
+  childCount: counter,
+  imageAssetIds: z.array(sha256),
+});
+export type ReferenceFrame = z.infer<typeof referenceFrame>;
+
 export const boardSummary = z.object({
   boardId: id,
   name: z.string(),
@@ -104,6 +138,8 @@ export const boardSummary = z.object({
   textItems: z.array(z.object({ id, text: z.string(), containerId: id.nullable() })),
   arrowCount: counter,
   commentCounts: z.object({ open: counter, resolved: counter }),
+  aiTasks: z.object({ open: counter, working: counter, done: counter, failed: counter }),
+  referenceFrames: z.array(referenceFrame),
   bounds: bounds.nullable(),
 });
 export type BoardSummary = z.infer<typeof boardSummary>;
@@ -123,7 +159,36 @@ export const commentAnchor = z.discriminatedUnion("type", [
   pointAnchor,
   z.object({ type: z.literal("element"), elementId: id, x: coordinate, y: coordinate }).strict(),
 ]);
-const noInlineBase64 = (value: string) => !/data:[^,\s]{0,255};base64,/i.test(value);
+const libraryCategory = z
+  .string()
+  .trim()
+  .max(60)
+  .refine(noInlineBase64, "Inline Base64 data is forbidden");
+export const libraryItemFields = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .refine(noInlineBase64, "Inline Base64 data is forbidden"),
+    category: libraryCategory,
+  })
+  .strict();
+const libraryPageLimit = counter.min(1).max(200);
+export const libraryFilters = z
+  .object({
+    q: z.string().trim().max(120).optional(),
+    category: libraryCategory.optional(),
+    limit: libraryPageLimit.default(100),
+    offset: counter.default(0),
+  })
+  .strict();
+export const listLibraryQuery = libraryFilters.extend({
+  limit: numericQuery.pipe(libraryPageLimit).default("100"),
+  offset: numericQuery.default("0"),
+});
+
 const commentAuthor = name.refine(noInlineBase64, "Inline Base64 data is forbidden");
 const commentBody = z
   .string()
@@ -131,31 +196,64 @@ const commentBody = z
   .min(1)
   .max(8192)
   .refine(noInlineBase64, "Inline Base64 data is forbidden");
-export const boardComment = z.object({
-  id,
-  boardId: id,
-  threadId: id,
-  anchor: commentAnchor,
-  orphaned: z.boolean(),
-  author: commentAuthor,
-  body: commentBody,
-  resolved: z.boolean(),
-  createdAt: timestamp,
-  updatedAt: timestamp,
-});
+const commentKind = z.enum(["note", "ai_task"]);
+const commentStatus = z.enum(["open", "working", "done", "failed"]);
+const snapshotSha256 = sha256.nullable();
+export const boardComment = z
+  .object({
+    id,
+    boardId: id,
+    threadId: id,
+    anchor: commentAnchor,
+    orphaned: z.boolean(),
+    author: commentAuthor,
+    body: commentBody,
+    resolved: z.boolean(),
+    resolvedAt: timestamp.nullable().optional(),
+    kind: commentKind.default("note"),
+    status: commentStatus.optional(),
+    snapshotSha256: snapshotSha256.default(null),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  })
+  .transform((comment) => ({
+    ...comment,
+    status: comment.status ?? (comment.resolved ? "done" : "open"),
+    resolvedAt:
+      comment.resolvedAt === undefined
+        ? comment.resolved
+          ? comment.updatedAt
+          : null
+        : comment.resolvedAt,
+  }))
+  .refine(
+    ({ status, resolved, resolvedAt }) =>
+      (status === "done") === resolved && (resolvedAt !== null) === resolved,
+    "Status and resolution disagree",
+  );
 const newComment = z
-  .object({ author: commentAuthor.default("Operator"), body: commentBody })
+  .object({
+    author: commentAuthor.default("Operator"),
+    body: commentBody,
+    kind: commentKind.default("note"),
+    status: commentStatus.optional(),
+    snapshotSha256: snapshotSha256.optional(),
+    idempotencyKey: id.optional(),
+    parentId: id.optional(),
+    reopen: z.boolean().optional(),
+  })
   .strict();
 export const nestedCommentInput = newComment.extend({
   threadId: id.optional(),
   anchor: inputAnchor.optional(),
 });
 export const hasValidCommentAnchor = (value: z.output<typeof nestedCommentInput>) =>
-  !(value.threadId && value.anchor);
-const nestedComment = nestedCommentInput.refine(
-  hasValidCommentAnchor,
-  "Replies inherit the thread anchor",
-);
+  !((value.threadId || value.parentId) && value.anchor);
+export const hasValidCommentReopen = ({ parentId, reopen }: z.output<typeof newComment>) =>
+  !reopen || parentId !== undefined;
+const nestedComment = nestedCommentInput
+  .refine(hasValidCommentAnchor, "Replies inherit the thread anchor")
+  .refine(hasValidCommentReopen, "Reopening requires parentId");
 const flatComment = z
   .discriminatedUnion("anchorType", [
     newComment.extend({ anchorType: z.literal("board") }),
@@ -163,7 +261,8 @@ const flatComment = z
     newComment.extend({ anchorType: z.literal("element"), anchorElementId: id }),
   ])
   .transform((value) => {
-    const { author, body, anchorType } = value;
+    const { anchorType, ...fields } = value;
+    const { author, body, kind, status, snapshotSha256, idempotencyKey, parentId, reopen } = fields;
     let anchor: z.output<typeof inputAnchor>;
     switch (anchorType) {
       case "board":
@@ -176,18 +275,50 @@ const flatComment = z
         anchor = { type: anchorType, elementId: value.anchorElementId };
         break;
     }
-    return { author, body, anchor, threadId: undefined };
-  });
+    return {
+      author,
+      body,
+      kind,
+      status,
+      snapshotSha256,
+      idempotencyKey,
+      parentId,
+      reopen,
+      anchor: parentId && anchorType === "board" ? undefined : anchor,
+      threadId: undefined,
+    };
+  })
+  .refine(hasValidCommentAnchor, "Replies inherit the thread anchor")
+  .refine(hasValidCommentReopen, "Reopening requires parentId");
 export const createComment = z.union([nestedComment, flatComment]);
-// Resolution applies to every comment in the thread. Body edits affect only the addressed comment.
+// The legacy resolved flag applies to the whole thread. Explicit status applies to one comment.
 export const patchCommentInput = z
   .object({
     body: commentBody.optional(),
     resolved: z.boolean().optional(),
+    kind: commentKind.optional(),
+    status: commentStatus.optional(),
+    snapshotSha256: snapshotSha256.optional(),
   })
   .strict();
-export const patchComment = patchCommentInput.refine(changed, "Provide a change");
-export const listCommentsQuery = z.object({ resolved: booleanQuery.optional() }).strict();
+export function validateCommentPatch(
+  { body, resolved, kind, status, snapshotSha256 }: z.output<typeof patchCommentInput>,
+  ctx: z.RefinementCtx,
+) {
+  if ([body, resolved, kind, status, snapshotSha256].every((value) => value === undefined))
+    ctx.addIssue({ code: "custom", message: "Provide a change" });
+  if (status !== undefined && resolved !== undefined && (status === "done") !== resolved)
+    ctx.addIssue({ code: "custom", message: "Status and resolved disagree" });
+}
+export const patchComment = patchCommentInput.superRefine(validateCommentPatch);
+export const commentFilters = z
+  .object({
+    resolved: z.boolean().optional(),
+    kind: commentKind.optional(),
+    status: commentStatus.optional(),
+  })
+  .strict();
+export const listCommentsQuery = commentFilters.extend({ resolved: booleanQuery.optional() });
 
 const commentEventPayload = { boardId: id, comment: boardComment };
 export const commentEvents = [
@@ -196,8 +327,10 @@ export const commentEvents = [
   z.object({ type: z.literal("comment:deleted"), ...commentEventPayload }),
 ] as const;
 export const commentEvent = z.discriminatedUnion("type", commentEvents);
-export type BoardComment = z.infer<typeof boardComment>;
-export type CommentEvent = z.infer<typeof commentEvent>;
+// Older clients can still construct comments and events without task metadata.
+export type BoardComment = z.input<typeof boardComment>;
+export type CanonicalBoardComment = z.output<typeof boardComment>;
+export type CommentEvent = z.input<typeof commentEvent>;
 export type CommentAnchor = z.infer<typeof commentAnchor>;
 
 export const FEEDBACK_PNG_LIMIT = 10 * 1024 * 1024;
@@ -344,6 +477,7 @@ export const feedbackEnvelope = z.object({
   items: z.array(feedbackItem),
   arrows: z.array(feedbackArrow),
   comments: z.array(feedbackThread),
+  referenceFrames: z.array(referenceFrame).default([]),
   pngSha256: sha256.nullable(),
   screenshotUrl: httpUrl.nullable(),
   screenshotScope: screenshotScope.optional(),

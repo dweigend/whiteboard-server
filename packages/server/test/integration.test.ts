@@ -7,20 +7,27 @@ import { join } from "node:path";
 import {
   ASSET_LIMIT,
   FEEDBACK_PNG_LIMIT,
+  LIBRARY_ITEM_LIMIT,
+  LIBRARY_PAGE_LIMIT,
   REST_LIMIT,
   WS_LIMIT,
   ack,
   agentBatchResult,
+  assetMetadata,
   boardComment,
   boardElementsPage,
   boardMetadata,
   boardSummary,
   feedbackDelivery,
   feedbackEnvelope,
+  importMermaidResult,
+  libraryItem,
+  libraryListResponse,
   originOf,
   project,
   scene,
   serverEvent,
+  snapshotMetadata,
 } from "@whiteboard/shared";
 import type { Element } from "@whiteboard/shared";
 import { Assets, restoreBackup } from "../src/assets";
@@ -1809,6 +1816,9 @@ test("the metadata migration preserves a pre-M2 board and scene", async () => {
     { version: 3 },
     { version: 4 },
     { version: 5 },
+    { version: 6 },
+    { version: 7 },
+    { version: 8 },
   ]);
 });
 
@@ -2046,6 +2056,8 @@ test("board reads summarize live content and paginate combined element filters",
     textItems: [{ id: "a_text", text: `${"W".repeat(159)}…`, containerId: null }],
     arrowCount: 1,
     commentCounts: { open: 1, resolved: 1 },
+    aiTasks: { open: 0, working: 0, done: 0, failed: 0 },
+    referenceFrames: [],
     bounds: { x: 0, y: 0, width: 960, height: 300 },
   });
 
@@ -2433,4 +2445,888 @@ test("feedback replays pending and delivered receipts and includes frame childre
     release.resolve();
     await receiver.stop(true);
   }
+});
+
+const libraryRoute = "/api/library";
+const libraryShape = {
+  ...geometry,
+  id: "shape",
+  type: "rectangle",
+  version: 1,
+  versionNonce: 0,
+  isDeleted: false,
+};
+
+test("the personal library persists item CRUD, filters, and pages across requests", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const elements = [libraryShape];
+  const create = async (name: string, category?: string) => {
+    const response = await app.post(libraryRoute, { name, category, elements });
+    expect(response.status).toBe(201);
+    return libraryItem.parse(await response.json());
+  };
+  const alpha = await create("  Överview  ", "  Reference  ");
+  expect(alpha).toMatchObject({ name: "Överview", category: "Reference", elements });
+  expect(alpha.updatedAt).toBe(alpha.createdAt);
+  const beta = await create("Checklist", "Planning");
+  const gamma = await create("Untitled");
+  expect(gamma.category).toBe("");
+
+  const itemPath = `${libraryRoute}/${alpha.id}`;
+  const replacement = [{ ...libraryShape, width: 75 }];
+  const updated = await app.patch(itemPath, { name: "Överview revised", elements: replacement });
+  expect(updated.status).toBe(200);
+  const revised = libraryItem.parse(await updated.json());
+  expect(revised).toMatchObject({
+    id: alpha.id,
+    name: "Överview revised",
+    category: "Reference",
+    elements: replacement,
+    createdAt: alpha.createdAt,
+  });
+  expect(revised.updatedAt).toBeGreaterThan(alpha.updatedAt);
+
+  await app.shutdown();
+  const reopened = launch(directory);
+  const list = async (query = "") =>
+    libraryListResponse.parse(await (await reopened.get(libraryRoute + query)).json());
+  const categories = ["Planning", "Reference"];
+  const all = await list();
+  expect(all.total).toBe(3);
+  expect(all.categories).toEqual(categories);
+  expect(all.items).toEqual(expect.arrayContaining([revised, beta, gamma]));
+  expect(all.items.map(({ updatedAt }) => updatedAt)).toEqual(
+    [revised, beta, gamma].map(({ updatedAt }) => updatedAt).sort((a, b) => b - a),
+  );
+  expect(await list("?q=%C3%96VERVIEW&category=Reference")).toEqual({
+    items: [revised],
+    categories,
+    total: 1,
+    nextOffset: null,
+  });
+  expect(await list("?q=planning")).toEqual({
+    items: [beta],
+    categories,
+    total: 1,
+    nextOffset: null,
+  });
+  expect(await list("?category=reference")).toEqual({
+    items: [],
+    categories,
+    total: 0,
+    nextOffset: null,
+  });
+  expect(await list("?category=")).toEqual({
+    items: [gamma],
+    categories,
+    total: 1,
+    nextOffset: null,
+  });
+  expect(await list("?limit=1&offset=1")).toEqual({
+    items: all.items.slice(1, 2),
+    categories,
+    total: 3,
+    nextOffset: 2,
+  });
+  expect((await reopened.remove(itemPath)).status).toBe(204);
+  expect(await list()).toMatchObject({ categories: ["Planning"], total: 2 });
+  expect((await reopened.patch(itemPath, { name: "Missing" })).status).toBe(404);
+  expect((await reopened.remove(itemPath)).status).toBe(404);
+});
+
+test("personal library requests reject invalid elements, metadata, pagination, and bodies", async () => {
+  const app = launch(await fixture());
+  const body = { name: "Shape", elements: [libraryShape] };
+  const inline = "data:image/png;base64,abc";
+  const image = { ...libraryShape, type: "image", scale: [1, 1], fileId: "a".repeat(64) };
+  for (const invalid of [
+    { ...body, name: " " },
+    { ...body, name: inline },
+    { ...body, category: inline },
+    { ...body, elements: [] },
+    { ...body, elements: Array(501).fill(libraryShape) },
+    { ...body, elements: [{ ...libraryShape, isDeleted: true }] },
+    { ...body, elements: [{ ...libraryShape, text: inline }] },
+    { ...body, elements: [image] },
+    { ...body, elements: [{ ...image, fileId: null }] },
+  ]) {
+    expect((await app.post(libraryRoute, invalid)).status).toBe(400);
+  }
+  expect((await app.get(`${libraryRoute}?limit=201`)).status).toBe(400);
+  expect((await app.get(`${libraryRoute}?offset=-1`)).status).toBe(400);
+  expect((await app.post(libraryRoute, { ...body, name: "a".repeat(REST_LIMIT) })).status).toBe(
+    413,
+  );
+  const item = libraryItem.parse(await (await app.post(libraryRoute, body)).json());
+  expect((await app.patch(`${libraryRoute}/${item.id}`, {})).status).toBe(400);
+  expect(await (await app.get(libraryRoute)).json()).toMatchObject({ items: [item], total: 1 });
+});
+
+test("personal library writes strip origins and list pages stop at the byte budget", async () => {
+  const app = launch(await fixture());
+  const customData = {
+    extension: { value: true },
+    whiteboard: { origin: "draft", layerId: "default" },
+    payload: "é".repeat(750_000),
+  };
+  const entry = { ...libraryShape, customData };
+  const expectedCustomData = { ...customData, whiteboard: { layerId: "default" } };
+  const ids = [];
+  for (const name of ["First", "Second", "Third"]) {
+    const response = await app.post(libraryRoute, { name, elements: [entry] });
+    expect(response.status).toBe(201);
+    const item = libraryItem.parse(await response.json());
+    expect(item.elements[0]?.customData).toEqual(expectedCustomData);
+    ids.push(item.id);
+  }
+  const route = `${libraryRoute}/${ids[2]}`;
+  const revised = await app.patch(route, { elements: [entry] });
+  expect(revised.status).toBe(200);
+  expect(libraryItem.parse(await revised.json()).elements[0]?.customData).toEqual(
+    expectedCustomData,
+  );
+
+  const oversized = [
+    { ...libraryShape, customData: { payload: "é".repeat(LIBRARY_ITEM_LIMIT / 2) } },
+  ];
+  expect((await app.post(libraryRoute, { name: "Oversized", elements: oversized })).status).toBe(
+    413,
+  );
+  expect((await app.patch(route, { elements: oversized })).status).toBe(413);
+
+  const first = await (await app.get(libraryRoute)).text();
+  expect(Buffer.byteLength(first)).toBeLessThanOrEqual(LIBRARY_PAGE_LIMIT);
+  const page = libraryListResponse.parse(JSON.parse(first));
+  expect(page.total).toBe(3);
+  expect(page.nextOffset).toBe(2);
+  expect(page.items.map(({ id }) => id)).toEqual(ids.slice(1).reverse());
+  expect(page.items.flatMap(({ elements }) => elements.map(originOf))).toEqual([
+    undefined,
+    undefined,
+  ]);
+  const last = libraryListResponse.parse(
+    await (await app.get(`${libraryRoute}?offset=${page.nextOffset}`)).json(),
+  );
+  expect(last.items.map(({ id }) => id)).toEqual(ids.slice(0, 1));
+  expect(last.nextOffset).toBeNull();
+});
+
+test("personal library image references pin assets until the last item releases them", async () => {
+  const app = launch(await fixture());
+  const upload = await fetch(`${app.base}/api/assets`, {
+    method: "POST",
+    headers: token,
+    body: feedbackPng,
+  });
+  expect(upload.status).toBe(201);
+  const { sha256 } = assetMetadata.parse(await upload.json());
+  const image = { ...libraryShape, type: "image", scale: [1, 1], fileId: sha256 };
+  const create = async (name: string) =>
+    libraryItem.parse(await (await app.post(libraryRoute, { name, elements: [image] })).json());
+  const first = await create("First");
+  const second = await create("Second");
+  const firstPath = `${libraryRoute}/${first.id}`;
+  const secondPath = `${libraryRoute}/${second.id}`;
+  const assetPath = `/api/assets/${sha256}`;
+  const afterGrace = Date.now() + 3_600_001;
+  expect((await app.snapshot()).elements).toEqual([]);
+  expect(app.instance.assets.collect(afterGrace)).toBe(0);
+  expect((await app.get(assetPath)).status).toBe(200);
+
+  expect((await app.patch(firstPath, { elements: [libraryShape] })).status).toBe(200);
+  expect(
+    (
+      await app.patch(secondPath, {
+        name: "Failed patch",
+        elements: [{ ...image, fileId: "f".repeat(64) }],
+      })
+    ).status,
+  ).toBe(400);
+  expect(await (await app.get(`${libraryRoute}?q=second`)).json()).toMatchObject({
+    items: [second],
+  });
+  expect(app.instance.assets.collect(afterGrace)).toBe(0);
+  expect((await app.remove(secondPath)).status).toBe(204);
+  expect(app.instance.assets.collect(afterGrace)).toBe(1);
+  expect((await app.get(assetPath)).status).toBe(404);
+});
+
+test("the web app restricts form submissions to its own origin", async () => {
+  const root = await fixture();
+  await writeFile(join(root, "index.html"), "<!doctype html><title>Whiteboard</title>");
+  const { base } = launch(root, { WEB_DIST: root });
+
+  for (const path of ["/", "/boards/default"]) {
+    const response = await fetch(base + path);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-security-policy")).toContain("form-action 'self'");
+  }
+});
+
+test("personal library writes use the API authentication, origin, and JSON checks", async () => {
+  const { base } = launch(await fixture());
+  const body = JSON.stringify({ name: "Shape", elements: [libraryShape] });
+  const json = { "Content-Type": "application/json" };
+  const send = (method: string, headers: HeadersInit, path = libraryRoute) =>
+    fetch(base + path, { method, headers, body: method === "DELETE" ? undefined : body });
+
+  expect((await fetch(base + libraryRoute)).status).toBe(401);
+  expect((await send("POST", json)).status).toBe(401);
+  expect((await send("POST", { ...token, ...json, Host: "foreign.invalid" })).status).toBe(403);
+  expect(
+    (await send("POST", { ...token, ...json, Origin: "https://foreign.invalid" })).status,
+  ).toBe(403);
+  expect((await send("POST", { ...token, ...json, "Sec-Fetch-Site": "cross-site" })).status).toBe(
+    403,
+  );
+  expect((await send("POST", token)).status).toBe(400);
+  const Cookie = await browserIdentity(base);
+  expect((await send("POST", { Cookie, ...json })).status).toBe(403);
+  const valid = await send("POST", { Cookie, ...json, Origin: base });
+  expect(valid.status).toBe(201);
+  const { id } = libraryItem.parse(await valid.json());
+  const path = `${libraryRoute}/${id}`;
+  expect(
+    (await send("PATCH", { Cookie, ...json, Origin: "https://foreign.invalid" }, path)).status,
+  ).toBe(403);
+  expect((await send("DELETE", { Cookie }, path)).status).toBe(403);
+  expect((await send("DELETE", { Cookie, Origin: base }, path)).status).toBe(204);
+});
+
+test("AI task comments publish status and pin raster snapshots until their last reference is removed", async () => {
+  const app = launch(await fixture());
+  const peer = await connect(app.base, 0, await browserIdentity(app.base));
+  const route = `${app.path}/comments`;
+  const upload = async (body: Buffer | string) => {
+    const response = await fetch(`${app.base}/api/assets`, {
+      method: "POST",
+      headers: token,
+      body,
+    });
+    expect(response.status).toBe(201);
+    return assetMetadata.parse(await response.json()).sha256;
+  };
+  const snapshotSha256 = await upload(feedbackPng);
+  const svgSha256 = await upload(svg);
+  const missing = "a".repeat(64);
+  const task = { body: "Trace the sketch", kind: "ai_task" };
+  for (const hash of [missing, svgSha256]) {
+    expect((await app.post(route, { ...task, snapshotSha256: hash })).status).toBe(400);
+  }
+  const created = await app.post(route, { ...task, snapshotSha256, anchorType: "board" });
+  expect(created.status).toBe(201);
+  const comment = boardComment.parse(await created.json());
+  expect(comment).toMatchObject({
+    kind: "ai_task",
+    status: "open",
+    resolved: false,
+    resolvedAt: null,
+    snapshotSha256,
+  });
+  expect(await peer.next("comment:created")).toMatchObject({ comment });
+  const replyResponse = await app.post(route, { ...task, threadId: comment.id, snapshotSha256 });
+  expect(replyResponse.status).toBe(201);
+  const reply = boardComment.parse(await replyResponse.json());
+  await peer.next("comment:created");
+
+  const commentRoute = `${route}/${comment.id}`;
+  for (const hash of [missing, svgSha256]) {
+    expect((await app.patch(commentRoute, { snapshotSha256: hash })).status).toBe(400);
+  }
+  expect((await app.patch(commentRoute, { status: "open", resolved: true })).status).toBe(400);
+  expect((await app.patch(commentRoute, { status: "done", resolved: false })).status).toBe(400);
+  const update = async (patch: object) => {
+    const response = await app.patch(commentRoute, patch);
+    expect(response.status).toBe(200);
+    const changed = boardComment.parse(await response.json());
+    expect(await peer.next("comment:updated")).toMatchObject({ comment: changed });
+    return changed;
+  };
+  const working = await update({ status: "working", resolved: false });
+  expect(working).toMatchObject({ status: "working", resolved: false, resolvedAt: null });
+  expect(
+    await (await app.get(`${route}?kind=ai_task&status=working&resolved=false`)).json(),
+  ).toEqual([working]);
+  expect(await (await app.get(`${route}?kind=note&status=working`)).json()).toEqual([]);
+  const done = await update({ status: "done" });
+  expect(done).toMatchObject({ status: "done", resolved: true });
+  expect(typeof done.resolvedAt).toBe("number");
+  expect((await update({ status: "done", resolved: true })).resolvedAt).toBe(done.resolvedAt);
+  expect(await update({ status: "failed" })).toMatchObject({
+    status: "failed",
+    resolved: false,
+    resolvedAt: null,
+  });
+  expect(boardSummary.parse(await (await app.get(`${app.path}/summary`)).json()).aiTasks).toEqual({
+    open: 1,
+    working: 0,
+    done: 0,
+    failed: 1,
+  });
+
+  const afterGrace = Date.now() + 2 * 60 * 60 * 1000;
+  expect(app.instance.assets.collect(afterGrace)).toBe(1);
+  expect(await update({ snapshotSha256: null })).toMatchObject({ snapshotSha256: null });
+  expect(app.instance.assets.collect(afterGrace)).toBe(0);
+  expect((await app.remove(`${route}/${reply.id}`)).status).toBe(204);
+  expect(app.instance.assets.collect(afterGrace)).toBe(1);
+
+  const board = boardMetadata.parse(
+    await (await app.post("/api/boards", { name: "Disposable" })).json(),
+  );
+  const hash = await upload(feedbackPng);
+  expect(
+    (await app.post(`/api/boards/${board.id}/comments`, { ...task, snapshotSha256: hash })).status,
+  ).toBe(201);
+  expect(app.instance.assets.collect(afterGrace)).toBe(0);
+  expect((await app.remove(`/api/boards/${board.id}`)).status).toBe(204);
+  expect(app.instance.assets.collect(afterGrace)).toBe(1);
+});
+
+test("comment creation replays a board-scoped key without broadcasting twice", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const peer = await connect(app.base, 0, await browserIdentity(app.base));
+  const route = `${app.path}/comments`;
+  const input = { body: "Review the sketch", idempotencyKey: "review", anchorType: "board" };
+  const response = await app.post(route, input);
+  expect(response.status).toBe(201);
+  const original = boardComment.parse(await response.json());
+  expect(await peer.next("comment:created")).toMatchObject({ comment: original });
+  const replay = await app.post(route, { ...input, body: "Updated client state" });
+  expect(replay.status).toBe(201);
+  expect(await replay.json()).toEqual(original);
+  expect(await (await app.get(route)).json()).toEqual([original]);
+
+  const marker = boardComment.parse(await (await app.post(route, { body: "Marker" })).json());
+  expect(await peer.next("comment:created")).toMatchObject({ comment: marker });
+  const board = boardMetadata.parse(
+    await (await app.post("/api/boards", { name: "Second board" })).json(),
+  );
+  const separate = await app.post(`/api/boards/${board.id}/comments`, input);
+  expect(separate.status).toBe(201);
+  expect(boardComment.parse(await separate.json()).id).not.toBe(original.id);
+
+  await app.shutdown();
+  const restarted = launch(directory);
+  expect(await (await restarted.post(route, input)).json()).toEqual(original);
+});
+
+test("a follow-up inserts the reply and reopens its parent in one transaction", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const peer = await connect(app.base, 0, await browserIdentity(app.base));
+  const route = `${app.path}/comments`;
+  const parent = boardComment.parse(
+    await (await app.post(route, { body: "Initial task", kind: "ai_task", status: "done" })).json(),
+  );
+  await peer.next("comment:created");
+  const input = { body: "Try a larger heading", reopen: true, idempotencyKey: "follow-up" };
+  expect((await app.post(route, input)).status).toBe(400);
+  expect((await app.post(route, { ...input, threadId: parent.id })).status).toBe(400);
+  const followUp = { ...input, parentId: parent.id };
+  expect((await app.post(route, { ...followUp, snapshotSha256: "a".repeat(64) })).status).toBe(400);
+
+  const upload = await fetch(`${app.base}/api/assets`, {
+    method: "POST",
+    headers: token,
+    body: feedbackPng,
+  });
+  expect(upload.status).toBe(201);
+  const snapshotSha256 = assetMetadata.parse(await upload.json()).sha256;
+  using db = new Database(join(directory, databaseName));
+  db.exec(`CREATE TRIGGER reject_reopen BEFORE UPDATE OF status ON board_comments
+    WHEN OLD.status = 'done' AND NEW.status = 'open'
+    BEGIN SELECT RAISE(ABORT, 'reopen test failure'); END`);
+  expect((await app.post(route, { ...followUp, snapshotSha256 })).status).toBe(500);
+  expect(await (await app.get(route)).json()).toEqual([parent]);
+  db.exec("DROP TRIGGER reject_reopen");
+
+  const response = await app.post(route, { ...followUp, snapshotSha256 });
+  expect(response.status).toBe(201);
+  const reply = boardComment.parse(await response.json());
+  expect(reply).toMatchObject({
+    threadId: parent.id,
+    body: input.body,
+    status: "open",
+    snapshotSha256,
+  });
+  expect(await peer.next("comment:created")).toMatchObject({ comment: reply });
+  const event = await peer.next("comment:updated");
+  if (event.type !== "comment:updated") throw new Error("Missing reopen event");
+  expect(event.comment).toMatchObject({
+    id: parent.id,
+    status: "open",
+    resolved: false,
+    resolvedAt: null,
+    updatedAt: reply.createdAt,
+    snapshotSha256,
+  });
+  expect(await (await app.get(route)).json()).toEqual([event.comment, reply]);
+  expect(app.instance.assets.collect(Date.now() + 2 * 60 * 60 * 1000)).toBe(0);
+});
+
+test("comment migration preserves legacy boolean and timestamp resolutions across restarts", async () => {
+  const directory = await fixture();
+  const original = launch(directory);
+  await original.shutdown();
+  {
+    using db = new Database(join(directory, databaseName));
+    db.exec(`
+      DROP INDEX board_comment_snapshots;
+      ALTER TABLE board_comments DROP COLUMN kind;
+      ALTER TABLE board_comments DROP COLUMN status;
+      ALTER TABLE board_comments DROP COLUMN snapshot_sha256;
+      DELETE FROM schema_migrations WHERE version = 7;
+
+      INSERT INTO board_comments
+        (id, board_id, thread_id, anchor_type, author, body, resolved, created_at, updated_at, resolved_at)
+      VALUES
+        ('boolean', 'default', 'boolean', 'board', 'Operator', 'Legacy boolean', 1, 100, 200, NULL),
+        ('timestamp', 'default', 'timestamp', 'board', 'Operator', 'Legacy timestamp', 0, 100, 200, 150),
+        ('unresolved', 'default', 'unresolved', 'board', 'Operator', 'Still open', 0, 100, 200, NULL);
+    `);
+  }
+  const app = launch(directory);
+  const route = `${app.path}/comments`;
+  const list = async () => boardComment.array().parse(await (await app.get(route)).json());
+  expect(await list()).toMatchObject([
+    {
+      id: "boolean",
+      kind: "note",
+      status: "done",
+      resolved: true,
+      resolvedAt: 200,
+      snapshotSha256: null,
+    },
+    { id: "timestamp", kind: "note", status: "done", resolved: true, resolvedAt: 150 },
+    { id: "unresolved", kind: "note", status: "open", resolved: false, resolvedAt: null },
+  ]);
+  const reply = boardComment.parse(
+    await (await app.post(route, { threadId: "boolean", body: "Reply" })).json(),
+  );
+  expect(reply).toMatchObject({ status: "done", resolved: true });
+  const reopened = await app.patch(`${route}/boolean`, { resolved: false });
+  expect(boardComment.parse(await reopened.json())).toMatchObject({
+    status: "open",
+    resolved: false,
+    resolvedAt: null,
+  });
+  expect(await list()).toContainEqual({
+    ...reply,
+    status: "open",
+    resolved: false,
+    resolvedAt: null,
+    updatedAt: expect.any(Number),
+  });
+  const working = boardComment.parse(
+    await (await app.patch(`${route}/unresolved`, { status: "working" })).json(),
+  );
+  await app.shutdown();
+  const resumed = launch(directory);
+  expect(boardComment.array().parse(await (await resumed.get(route)).json())).toContainEqual(
+    working,
+  );
+});
+
+test("discarding an origin creates one reversible edit with repaired links and orphaned comments", async () => {
+  const app = launch(await fixture());
+  const initial = await app.post(`${app.path}/batches`, {
+    baseRevision: 0,
+    idempotencyKey: "create-variant",
+    operations: [
+      { type: "box", id: "one", origin: "variant" },
+      { type: "box", id: "two", origin: "variant" },
+      { type: "box", id: "keep" },
+      { type: "arrow", id: "link", startId: "one", endId: "keep" },
+    ],
+  });
+  expect(initial.status).toBe(200);
+  const comments = `${app.path}/comments`;
+  const comment = boardComment.parse(
+    await (
+      await app.post(comments, {
+        body: "Keep the anchor",
+        anchor: { type: "element", elementId: "one" },
+      })
+    ).json(),
+  );
+  const peer = await connect(app.base, 1, await browserIdentity(app.base));
+  const snapshots = `${app.path}/snapshots`;
+  const route = `${app.path}/origins/variant`;
+  const stale = await app.remove(`${route}?expectedRevision=0`);
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({
+    error: "Board revision changed",
+    currentRevision: 1,
+    currentElements: (await app.snapshot()).elements,
+  });
+  expect((await app.remove(`${app.path}/origins/bad%20origin`)).status).toBe(400);
+  expect((await app.remove(`${route}?expectedRevision=-1`)).status).toBe(400);
+  for (const [header, value] of [
+    ["Origin", "https://foreign.invalid"],
+    ["Sec-Fetch-Site", "cross-site"],
+    ["Host", "foreign.invalid"],
+  ] as const) {
+    expect(
+      (await fetch(app.base + route, { method: "DELETE", headers: { ...token, [header]: value } }))
+        .status,
+    ).toBe(403);
+  }
+  expect((await fetch(app.base + route, { method: "DELETE" })).status).toBe(401);
+  expect(await (await app.get(snapshots)).json()).toHaveLength(1);
+  const result = await app.remove(`${route}?expectedRevision=1`);
+  expect(result.status).toBe(200);
+  expect(await result.json()).toEqual({
+    boardId: "default",
+    origin: "variant",
+    deletedIds: ["one", "two"],
+    revision: 2,
+    changed: true,
+  });
+  expect(await peer.next("delta")).toMatchObject({
+    revision: 2,
+    elements: [
+      { id: "one", isDeleted: true, deletedRevision: 2 },
+      { id: "two", isDeleted: true, deletedRevision: 2 },
+      { id: "link", startBinding: null, endBinding: { elementId: "keep" } },
+    ],
+  });
+  expect(await peer.next("comment:updated")).toMatchObject({
+    comment: { id: comment.id, orphaned: true },
+  });
+  expect(await (await app.remove(route)).json()).toEqual({
+    boardId: "default",
+    origin: "variant",
+    deletedIds: [],
+    revision: 2,
+    changed: false,
+  });
+  const entries = snapshotMetadata.array().parse(await (await app.get(snapshots)).json());
+  expect(entries.map(({ revision }) => revision)).toEqual([1, 0]);
+  const restore = await app.post(`${snapshots}/${entries[0]?.id}/restore`, {
+    expectedRevision: 2,
+    idempotencyKey: "restore-variant",
+  });
+  expect(restore.status).toBe(200);
+  expect(await peer.next("delta")).toMatchObject({ revision: 3 });
+  expect(await peer.next("comment:updated")).toMatchObject({
+    comment: { id: comment.id, orphaned: false },
+  });
+  expect((await app.snapshot()).elements).toMatchObject([
+    { id: "one" },
+    { id: "two" },
+    { id: "keep" },
+    { id: "link", startBinding: { elementId: "one" } },
+  ]);
+});
+
+test("reference frames survive browser edits and appear with live children in summaries and feedback", async () => {
+  const received: unknown[] = [];
+  const receiver = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      received.push(await request.json());
+      return new Response(null, { status: 204 });
+    },
+  });
+  stop.push(async () => receiver.stop(true));
+  const app = launch(await fixture(), {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([
+      { id: "review", url: receiver.url.href, format: "json" },
+    ]),
+  });
+  expect((await app.patch(app.path, { feedbackTargetId: "review" })).status).toBe(200);
+  const upload = async (body: Buffer | string) => {
+    const response = await fetch(`${app.base}/api/assets`, {
+      method: "POST",
+      headers: token,
+      body,
+    });
+    expect(response.status).toBe(201);
+    return assetMetadata.parse(await response.json()).sha256;
+  };
+  const png = await upload(feedbackPng);
+  const embeddedSvg = await upload(svg);
+  const batchRoute = `${app.path}/batches`;
+  const style = { role: "style", label: "Daylight" } as const;
+  const palette = { role: "palette" } as const;
+  const initial = await app.post(batchRoute, {
+    baseRevision: 0,
+    idempotencyKey: "moodboard",
+    operations: [
+      { type: "frame", id: "mood", name: "Mood", ref: style },
+      { type: "frame", id: "plain", ref: null },
+      { type: "image", id: "a", fileId: png, frameId: "mood" },
+      { type: "image", id: "b", fileId: embeddedSvg, frameId: "mood" },
+      { type: "image", id: "c", fileId: png, frameId: "mood" },
+      { type: "box", id: "child", frameId: "mood" },
+    ],
+  });
+  expect(initial.status).toBe(200);
+  const summary = async () =>
+    boardSummary.parse(await (await app.get(`${app.path}/summary`)).json());
+  const expected = {
+    id: "mood",
+    name: "Mood",
+    ...style,
+    bounds: { x: 0, y: 0, width: 480, height: 320 },
+    childCount: 4,
+    imageAssetIds: [png, embeddedSvg].sort(),
+  };
+  expect((await summary()).referenceFrames).toEqual([expected]);
+  const invalid = async (operation: object) =>
+    app.post(batchRoute, {
+      idempotencyKey: "invalid-ref",
+      baseRevision: 1,
+      operations: [operation],
+    });
+  expect((await invalid({ type: "update", id: "child", ref: palette })).status).toBe(400);
+  expect(
+    (
+      await invalid({
+        type: "update",
+        id: "mood",
+        ref: { role: "style", label: "data:image/svg+xml;base64,PHN2Zw==" },
+      })
+    ).status,
+  ).toBe(400);
+
+  const peer = await connect(app.base, 1, await browserIdentity(app.base));
+  const frame = (await app.snapshot()).elements.find(({ id }) => id === "mood");
+  if (!frame) throw new Error("Missing moodboard frame");
+  peer.send("move-mood", 1, [
+    {
+      ...frame,
+      x: 120,
+      version: frame.version + 1,
+      customData: { app: { value: 42 }, whiteboard: { extra: true, ref: style } },
+    },
+  ]);
+  expect(await peer.next("ack")).toMatchObject({
+    revision: 2,
+    accepted: ["mood"],
+    canonicalElements: [{ customData: { whiteboard: { ref: style } } }],
+  });
+  expect((await summary()).referenceFrames).toEqual([
+    { ...expected, bounds: { ...expected.bounds, x: 120 } },
+  ]);
+  const updated = await app.post(batchRoute, {
+    baseRevision: 2,
+    idempotencyKey: "adjust-mood",
+    operations: [
+      { type: "update", id: "mood", ref: palette },
+      { type: "delete", id: "b" },
+    ],
+  });
+  expect(updated.status).toBe(200);
+  expect(await peer.next("delta")).toMatchObject({
+    revision: 3,
+    elements: expect.arrayContaining([
+      expect.objectContaining({
+        id: "mood",
+        customData: { app: { value: 42 }, whiteboard: { extra: true, ref: palette } },
+      }),
+    ]),
+  });
+  const frames = (await summary()).referenceFrames;
+  expect(frames).toEqual([
+    {
+      ...expected,
+      ...palette,
+      label: null,
+      childCount: 3,
+      imageAssetIds: [png],
+      bounds: { ...expected.bounds, x: 120 },
+    },
+  ]);
+  expect((await app.post(`${app.path}/feedback`, { selectedIds: ["child"] })).status).toBe(200);
+  expect(feedbackEnvelope.parse(received[0]).referenceFrames).toEqual(frames);
+  expect(
+    (
+      await app.post(batchRoute, {
+        baseRevision: 3,
+        idempotencyKey: "clear-mood",
+        operations: [{ type: "update", id: "mood", ref: null }],
+      })
+    ).status,
+  ).toBe(200);
+  expect((await summary()).referenceFrames).toEqual([]);
+  expect((await app.snapshot()).elements.find(({ id }) => id === "mood")?.customData).toEqual({
+    app: { value: 42 },
+    whiteboard: { extra: true },
+  });
+});
+
+test("Mermaid imports commit once, auto-place beside existing content and support origin discard", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/mermaid`;
+  const initial = importMermaidResult.parse(
+    await (await app.post(route, { source: "graph LR; A-->B" })).json(),
+  );
+  expect(initial.bounds).toMatchObject({ x: 100, y: 100 });
+  expect(initial.revision).toBe(1);
+
+  const beside = importMermaidResult.parse(
+    await (await app.post(route, { source: "graph TD; C" })).json(),
+  );
+  expect(beside.bounds.x).toBe(initial.bounds.x + initial.bounds.width + 120);
+  expect(beside.bounds.y).toBe(initial.bounds.y);
+
+  const input = {
+    source: "flowchart TD; subgraph stages [Stages]; E[Entry] --> F{Done}; end",
+    x: -40,
+    y: 800,
+    origin: "draft",
+    frameTitle: "Draft",
+    idempotencyKey: "draft-import",
+    expectedRevision: beside.revision,
+  };
+  const imported = importMermaidResult.parse(await (await app.post(route, input)).json());
+  expect(imported.bounds).toMatchObject({ x: -40, y: 800 });
+  expect(imported.revision).toBe(beside.revision + 1);
+  const { elements } = await app.snapshot();
+  expect(
+    elements
+      .filter((element) => originOf(element) === "draft")
+      .map(({ id }) => id)
+      .sort(),
+  ).toEqual([...imported.createdIds].sort());
+  expect(elements).toContainEqual(expect.objectContaining({ type: "frame", name: "Draft" }));
+  expect(elements).toContainEqual(expect.objectContaining({ type: "frame", name: "Stages" }));
+  expect(importMermaidResult.parse(await (await app.post(route, input)).json())).toEqual(imported);
+  expect((await app.post(route, { ...input, x: -50 })).status).toBe(409);
+  expect((await app.post(route, { ...input, idempotencyKey: "another" })).status).toBe(409);
+  const snapshots = snapshotMetadata
+    .array()
+    .parse(await (await app.get(`${app.path}/snapshots`)).json());
+  expect(snapshots.map(({ revision }) => revision)).toEqual([2, 1, 0]);
+
+  expect((await app.remove(`${app.path}/origins/draft`)).status).toBe(200);
+  const remaining = await app.snapshot();
+  expect(remaining.elements.map(({ id }) => id).sort()).toEqual(
+    [...initial.createdIds, ...beside.createdIds].sort(),
+  );
+  expect(remaining.revision).toBe(imported.revision + 1);
+  const replay = importMermaidResult.parse(await (await app.post(route, input)).json());
+  expect(replay).toMatchObject({
+    bounds: imported.bounds,
+    createdIds: imported.createdIds,
+    revision: remaining.revision,
+  });
+});
+
+test("unkeyed Mermaid imports accept class signatures without storing command receipts", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  const response = await app.post(`${app.path}/mermaid`, {
+    source: "classDiagram\nRepo : +save(data:Map,n:int)",
+  });
+  expect(response.status).toBe(200);
+  expect(importMermaidResult.parse(await response.json()).diagramType).toBe("classDiagram");
+  expect((await app.snapshot()).elements.map(({ text }) => text)).toContain(
+    "Repo\n+save(data:Map,n:int)",
+  );
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  expect(db.query("SELECT COUNT(*) AS count FROM board_commands").get()).toEqual({ count: 0 });
+});
+
+test("Mermaid import rejects unsupported, malformed and oversized diagrams", async () => {
+  const app = launch(await fixture());
+  const route = `${app.path}/mermaid`;
+  for (const source of [
+    "",
+    "%% commented out",
+    'pie\n"One": 1',
+    "flowchart LR",
+    "flowchart TD; A[Open --> B",
+    "sequenceDiagram\nA-->B",
+    "classDiagram\nclass Test {",
+    `graph TD\n${Array.from({ length: 201 }, (_, index) => `N${index}`).join("\n")}`,
+    `graph TD\n${"A-->B\n".repeat(401)}`,
+    "graph LR\nA[data:image/png;base64,AAAA]",
+    "x".repeat(32769),
+  ]) {
+    const response = await app.post(route, { source });
+    expect(response.status).toBe(400);
+    if (source.startsWith("pie"))
+      expect(await response.text()).toContain("flowchart, graph, sequenceDiagram, classDiagram");
+  }
+  expect((await app.snapshot()).revision).toBe(0);
+});
+
+test("Mermaid import uses the existing JSON and request security checks", async () => {
+  const app = launch(await fixture());
+  const url = `${app.base}${app.path}/mermaid`;
+  const body = JSON.stringify({ source: "graph LR; A" });
+  const json = { "Content-Type": "application/json" };
+  for (const [headers, status] of [
+    [json, 401],
+    [{ ...json, ...token, Host: "forbidden.example.com" }, 403],
+    [{ ...json, ...token, Origin: "https://forbidden.example.com" }, 403],
+    [{ ...json, ...token, "Sec-Fetch-Site": "cross-site" }, 403],
+    [token, 400],
+  ] as const) {
+    expect((await fetch(url, { method: "POST", headers, body })).status).toBe(status);
+  }
+  expect((await app.snapshot()).revision).toBe(0);
+});
+
+test("follow-up reopen resets only done or failed parents and library stripOrigin prunes empty wrappers", async () => {
+  const app = launch(await fixture());
+  const commentsRoute = `${app.path}/comments`;
+  const created = boardComment.parse(
+    await (
+      await app.post(commentsRoute, {
+        author: "Operator",
+        kind: "ai_task",
+        body: "Start work",
+        anchor: { type: "board" },
+      })
+    ).json(),
+  );
+  expect((await app.patch(`${commentsRoute}/${created.id}`, { status: "working" })).status).toBe(
+    200,
+  );
+
+  const duringWork = await app.post(commentsRoute, {
+    author: "Operator",
+    body: "Extra detail while working",
+    parentId: created.id,
+    reopen: true,
+    idempotencyKey: "followup-working",
+  });
+  expect(duringWork.status).toBe(201);
+  const afterWork = boardComment
+    .array()
+    .parse(await (await app.get(commentsRoute)).json())
+    .find(({ id }) => id === created.id);
+  expect(afterWork?.status).toBe("working");
+
+  expect((await app.patch(`${commentsRoute}/${created.id}`, { status: "done" })).status).toBe(200);
+  const afterDone = await app.post(commentsRoute, {
+    author: "Operator",
+    body: "Revise after done",
+    parentId: created.id,
+    reopen: true,
+    idempotencyKey: "followup-done",
+  });
+  expect(afterDone.status).toBe(201);
+  const reopened = boardComment
+    .array()
+    .parse(await (await app.get(commentsRoute)).json())
+    .find(({ id }) => id === created.id);
+  expect(reopened?.status).toBe("open");
+
+  const saved = libraryItem.parse(
+    await (
+      await app.post(libraryRoute, {
+        name: "Clean wrapper",
+        elements: [{ ...libraryShape, customData: { whiteboard: { origin: "task-1" } } }],
+      })
+    ).json(),
+  );
+  expect(saved.elements[0]).not.toHaveProperty("customData");
 });

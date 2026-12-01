@@ -11,6 +11,17 @@ function dataUrl(blob: Blob): Promise<BinaryFileData["dataURL"]> {
   });
 }
 
+export async function loadFile(fileId: string, signal?: AbortSignal): Promise<BinaryFileData> {
+  const response = await request(`/api/assets/${fileId}`, { signal });
+  const blob = await response.blob();
+  return {
+    id: fileId as FileId,
+    mimeType: blob.type as BinaryFileData["mimeType"],
+    dataURL: await dataUrl(blob),
+    created: Date.now(),
+  };
+}
+
 export function hydrateFiles(api: ExcalidrawImperativeAPI, report: (error: unknown) => void) {
   const available = new Set<string>();
   const pending = new Set<string>();
@@ -26,15 +37,8 @@ export function hydrateFiles(api: ExcalidrawImperativeAPI, report: (error: unkno
       if (!fileId) break;
       pending.delete(fileId);
       active++;
-      void request(`/api/assets/${fileId}`, { signal: abort.signal })
-        .then((response) => response.blob())
-        .then(async (blob) => {
-          const file = {
-            id: fileId as FileId,
-            mimeType: blob.type as BinaryFileData["mimeType"],
-            dataURL: await dataUrl(blob),
-            created: Date.now(),
-          };
+      void loadFile(fileId, abort.signal)
+        .then((file) => {
           if (abort.signal.aborted) return;
           loaded.push(file);
           if (!frame) {

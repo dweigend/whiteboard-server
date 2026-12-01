@@ -2,20 +2,28 @@ import { join } from "node:path";
 import {
   BROADCAST_LIMIT,
   type CommentEvent,
+  type ImportMermaidRequest,
+  LIBRARY_ITEM_LIMIT,
   WS_LIMIT,
   agentBatch,
   browserBatch,
   counter,
   createBoard,
   createComment,
+  createLibraryItem,
   createProject,
   deleteProjectQuery,
+  type discardOriginOptions,
+  discardOriginQuery,
   id,
+  importMermaidRequest,
   listBoardElementsQuery,
   listBoardsQuery,
   listCommentsQuery,
+  listLibraryQuery,
   patchBoard,
   patchComment,
+  patchLibraryItem,
   patchProject,
   restoreBatch,
   retryFeedback,
@@ -34,6 +42,7 @@ import { HttpError } from "./errors";
 import { Feedback } from "./feedback";
 import { readFeedback } from "./feedback-upload";
 import { contentLength, withJson } from "./http-body";
+import { Library } from "./library";
 import { createMcpHandler } from "./mcp";
 import { Projects } from "./projects";
 import { CommandQueue } from "./queue";
@@ -50,7 +59,7 @@ type Bindings = { peer?: string };
 
 const bufferedLimit = 4 * 1024 * 1024;
 const csp =
-  "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const svgCsp = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 function parse<S extends ZodType>(schema: S, body: unknown): S["_output"] {
@@ -119,6 +128,7 @@ function serve(
 ) {
   const { config } = auth;
   const projects = new Projects(db);
+  const library = new Library(db);
   const comments = new Comments(db);
   const boards = new Boards(db, comments);
   const assets = new Assets(db, config.DATA_DIR);
@@ -157,31 +167,46 @@ function serve(
     for (const ws of sockets.get(event.boardId) ?? []) send(ws, message);
   }
 
+  function publishCommit(board: string, result: ReturnType<Boards["browser"]>, sender?: Socket) {
+    const { ack, delta, changed } = result;
+    if (sender) {
+      const response = JSON.stringify(ack);
+      send(
+        sender,
+        Buffer.byteLength(response) <= WS_LIMIT ? response : syncMessage(ack.revision, ack.batchId),
+      );
+    }
+    if (changed) {
+      let message = JSON.stringify({ type: "delta", revision: ack.revision, elements: delta });
+      if (Buffer.byteLength(message) > BROADCAST_LIMIT) message = syncMessage(ack.revision);
+      for (const ws of sockets.get(board) ?? []) {
+        if (ws !== sender) send(ws, message);
+      }
+    }
+    for (const comment of result.updatedComments) {
+      broadcastComment({ type: "comment:updated", boardId: board, comment });
+    }
+    return ack;
+  }
+
   function apply(board: string, commit: () => ReturnType<Boards["browser"]>, sender?: Socket) {
-    return queue.run(board, () => {
-      const result = commit();
-      const { ack, delta, changed } = result;
-      if (sender) {
-        const response = JSON.stringify(ack);
-        send(
-          sender,
-          Buffer.byteLength(response) <= WS_LIMIT
-            ? response
-            : syncMessage(ack.revision, ack.batchId),
-        );
-      }
-      if (changed) {
-        let message = JSON.stringify({ type: "delta", revision: ack.revision, elements: delta });
-        if (Buffer.byteLength(message) > BROADCAST_LIMIT) message = syncMessage(ack.revision);
-        for (const ws of sockets.get(board) ?? []) {
-          if (ws !== sender) send(ws, message);
-        }
-      }
-      for (const comment of result.updatedComments) {
-        broadcastComment({ type: "comment:updated", boardId: board, comment });
-      }
-      return ack;
-    });
+    return queue.run(board, () => publishCommit(board, commit(), sender));
+  }
+
+  function importMermaid(board: string, input: ImportMermaidRequest) {
+    return queue.run(board, () =>
+      boards.importMermaid(board, input, (result) => publishCommit(board, result)),
+    );
+  }
+
+  function discardOrigin(
+    board: string,
+    origin: string,
+    options: ReturnType<typeof discardOriginOptions.parse>,
+  ) {
+    return queue.run(board, () =>
+      boards.discardOrigin(board, origin, options, (result) => publishCommit(board, result)),
+    );
   }
 
   function addBoard(input: ReturnType<typeof createBoard.parse>) {
@@ -189,16 +214,18 @@ function serve(
     return boards.create(input);
   }
 
-  function listComments(board: string, resolved?: boolean) {
+  function listComments(board: string, filters: ReturnType<typeof listCommentsQuery.parse>) {
     boards.getBoard(board);
-    return comments.list(board, resolved);
+    return comments.list(board, filters);
   }
 
   function addComment(board: string, input: ReturnType<typeof createComment.parse>) {
     return queue.run(board, () => {
       boards.getBoard(board);
-      const comment = comments.create(board, input);
-      broadcastComment({ type: "comment:created", boardId: board, comment });
+      const { comment, created, reopened } = comments.create(board, input);
+      if (created) broadcastComment({ type: "comment:created", boardId: board, comment });
+      if (reopened)
+        broadcastComment({ type: "comment:updated", boardId: board, comment: reopened });
       return comment;
     });
   }
@@ -229,12 +256,15 @@ function serve(
       list_projects: () => ({ projects: projects.list() }),
       create_project: (input) => projects.create(input),
       list_boards: (filters) => ({ boards: boards.list(filters) }),
+      list_library: (filters) => library.list(filters),
       create_board: addBoard,
       get_board_summary: ({ boardId }) => boards.summary(boardId),
       get_board_elements: ({ boardId, ...filters }) => boards.elements(boardId, filters),
       apply_board_operations: ({ boardId, ...batch }) =>
         apply(boardId, () => boards.agent(boardId, batch)),
-      list_comments: ({ boardId, resolved }) => ({ comments: listComments(boardId, resolved) }),
+      import_mermaid: ({ boardId, ...input }) => importMermaid(boardId, input),
+      discard_origin: ({ boardId, origin, ...options }) => discardOrigin(boardId, origin, options),
+      list_comments: ({ boardId, ...filters }) => ({ comments: listComments(boardId, filters) }),
       add_comment: ({ boardId, ...input }) => addComment(boardId, input),
       update_comment: ({ boardId, commentId, ...input }) =>
         updateComment(boardId, commentId, input),
@@ -325,6 +355,28 @@ function serve(
     return c.body(null, 204);
   });
 
+  app.get("/api/library", (c) => c.json(library.list(parse(listLibraryQuery, c.req.query()))));
+  app.post("/api/library", (c) =>
+    withJson(
+      c.req.raw,
+      (body) => c.json(library.create(parse(createLibraryItem, body)), 201),
+      reserve,
+      LIBRARY_ITEM_LIMIT,
+    ),
+  );
+  app.patch("/api/library/:id", (c) =>
+    withJson(
+      c.req.raw,
+      (body) => c.json(library.patch(parse(id, c.req.param("id")), parse(patchLibraryItem, body))),
+      reserve,
+      LIBRARY_ITEM_LIMIT,
+    ),
+  );
+  app.delete("/api/library/:id", (c) => {
+    library.remove(parse(id, c.req.param("id")));
+    return c.body(null, 204);
+  });
+
   app.get("/api/boards", (c) => c.json(boards.list(parse(listBoardsQuery, c.req.query()))));
   app.post("/api/boards", (c) =>
     withJson(c.req.raw, (body) => c.json(addBoard(parse(createBoard, body)), 201), reserve),
@@ -350,10 +402,18 @@ function serve(
     return c.body(null, 204);
   });
 
-  app.get("/api/boards/:id/comments", (c) =>
+  app.delete("/api/boards/:id/origins/:origin", async (c) =>
     c.json(
-      listComments(parse(id, c.req.param("id")), parse(listCommentsQuery, c.req.query()).resolved),
+      await discardOrigin(
+        parse(id, c.req.param("id")),
+        c.req.param("origin"),
+        parse(discardOriginQuery, c.req.query()),
+      ),
     ),
+  );
+
+  app.get("/api/boards/:id/comments", (c) =>
+    c.json(listComments(parse(id, c.req.param("id")), parse(listCommentsQuery, c.req.query()))),
   );
   app.post("/api/boards/:id/comments", (c) =>
     withJson(
@@ -436,6 +496,16 @@ function serve(
         const batch = parse(agentBatch, body);
         return c.json(await apply(board, () => boards.agent(board, batch)));
       },
+      reserve,
+    ),
+  );
+  app.post("/api/boards/:id/mermaid", (c) =>
+    withJson(
+      c.req.raw,
+      async (body) =>
+        c.json(
+          await importMermaid(parse(id, c.req.param("id")), parse(importMermaidRequest, body)),
+        ),
       reserve,
     ),
   );

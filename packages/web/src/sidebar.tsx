@@ -82,7 +82,13 @@ export function Sidebar({
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (id === boardId) onClose();
-    else void onOpen(id);
+    else void openAndClose(id);
+  }
+
+  async function openAndClose(id: string, force?: boolean) {
+    const opened = await onOpen(id, force);
+    if (opened) onClose();
+    return opened;
   }
 
   function renderBoard(board: BoardMetadata) {
@@ -181,8 +187,8 @@ export function Sidebar({
 
   return (
     <>
-      <nav className="dock sidebar" aria-label="Boards" hidden={hidden}>
-        <header className="dock-header">
+      <nav className="surface sidebar" aria-label="Boards" hidden={hidden}>
+        <header className="panel-header">
           <h2>Boards</h2>
           <IconButton
             icon="folder"
@@ -198,12 +204,7 @@ export function Sidebar({
               setEditing({ kind: "new-board", projectId: current?.projectId ?? rootProject })
             }
           />
-          <IconButton
-            className="compact-only"
-            icon="close"
-            label="Close boards"
-            onClick={onClose}
-          />
+          <IconButton icon="close" label="Close boards" onClick={onClose} />
         </header>
         <div className="sidebar-tools">
           <label className="search">
@@ -225,7 +226,7 @@ export function Sidebar({
             Show archived
           </label>
         </div>
-        <div className="dock-scroll">
+        <div className="panel-scroll">
           <ErrorText>{archive.error}</ErrorText>
           {error && (
             <div className="notice">
@@ -253,7 +254,7 @@ export function Sidebar({
           editing={editing}
           data={data}
           boardId={boardId}
-          onOpen={onOpen}
+          onOpen={openAndClose}
           onChanged={refresh}
           onClose={() => setEditing(undefined)}
         />

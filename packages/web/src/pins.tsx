@@ -1,111 +1,133 @@
-import { viewportCoordsToSceneCoords } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
-import { useEffect, useReducer } from "react";
-import type { Thread } from "./comments";
-import { anchorPoint } from "./scene";
+import type { Pin } from "./comments";
+import type { Dispatch } from "./dispatch";
+import { useScene } from "./floating";
+import { Icon, type IconName } from "./icons";
+import type { Draft } from "./outbox";
+import { referenceName } from "./references";
+import { type Point, anchorPoint, referenceOf, targetPoint } from "./scene";
 
-export type Point = { x: number; y: number };
+export const statuses = {
+  open: { label: "Queued", icon: "spark" },
+  working: { label: "Working", icon: "spark" },
+  done: { label: "Done", icon: "check" },
+  failed: { label: "Failed", icon: "alert" },
+} as const;
 
-export function CommentPins({
+export const pinIcon = ({ kind, status }: Pick<Pin, "kind" | "status">): IconName =>
+  kind === "note" && status === "open" ? "comment" : statuses[status].icon;
+
+/** Notes have the same statuses as tasks, but nothing works on them. */
+export const pinStatus = ({ kind, status }: Pick<Pin, "kind" | "status">) =>
+  kind === "note" ? (status === "done" ? "Resolved" : "Note") : statuses[status].label;
+
+export const needsRetry = (dispatch: Dispatch | undefined) =>
+  dispatch?.state === "failed" || dispatch?.state === "unsent" || dispatch?.state === "unconfirmed";
+
+/** Everything that marks a place on the board: tasks, notes, drafts and reference frames. */
+export function Pins({
   api,
-  threads,
+  pins,
+  drafts,
+  dispatches,
+  sending,
   active,
-  draft,
+  composing,
   onSelect,
 }: {
   api: ExcalidrawImperativeAPI;
-  threads: readonly Thread[];
-  active?: string;
-  draft?: Point;
-  onSelect: (thread: Thread) => void;
+  pins: readonly Pin[];
+  drafts: readonly Draft[];
+  dispatches: Readonly<Record<string, Dispatch>>;
+  sending: ReadonlySet<string>;
+  active: string | undefined;
+  /** Where the pin of the task that is being written will be. */
+  composing: Point | undefined;
+  onSelect: (id: string) => void;
 }) {
-  const [, redraw] = useReducer((count: number) => count + 1, 0);
-
-  useEffect(() => {
-    let frame = 0;
-    const schedule = () => {
-      frame ||= requestAnimationFrame(() => {
-        frame = 0;
-        redraw();
-      });
-    };
-    const unsubscribe = [api.onChange(schedule), api.onScrollChange(schedule)];
-    return () => {
-      for (const stop of unsubscribe) stop();
-      cancelAnimationFrame(frame);
-    };
-  }, [api]);
-
-  const { scrollX, scrollY, zoom } = api.getAppState();
-  const elements = api.getSceneElements();
+  const { elements, zoom, toScreen } = useScene(api);
   const stacked = new Map<string, number>();
-  const position = ({ x, y }: Point, offset = 0) => ({
-    transform: `translate(${(x + scrollX) * zoom.value + offset}px, ${(y + scrollY) * zoom.value}px)`,
-  });
+  const position = (point: Point) => {
+    const key = `${Math.round(point.x)}:${Math.round(point.y)}`;
+    const index = stacked.get(key) ?? 0;
+    stacked.set(key, index + 1);
+    const { x, y } = toScreen(point);
+    return { transform: `translate(${x + index * 22}px, ${y}px)` };
+  };
 
   return (
     <div className="pins">
-      {threads.map((thread) => {
-        const point = anchorPoint(elements, thread);
+      {elements.map((el) => {
+        const reference = referenceOf(el);
+        if (!reference) return null;
+        const { x, y } = toScreen({ x: el.x + el.width, y: el.y });
+        return (
+          <span
+            key={el.id}
+            className="reference-badge"
+            data-small={el.width * zoom < 220 || undefined}
+            style={{ transform: `translate(calc(${x}px - 100%), calc(${y}px - 100% - 4px))` }}
+          >
+            <Icon name="reference" />
+            <span>{reference.label || referenceName(reference.role)}</span>
+          </span>
+        );
+      })}
+      {/* Oldest first, so that tabbing follows the queue. */}
+      {[...pins].reverse().map((pin) => {
+        const point = anchorPoint(elements, pin);
         if (!point) return null;
-        const key = `${point.x}:${point.y}`;
-        const index = stacked.get(key) ?? 0;
-        stacked.set(key, index + 1);
+        const retry = [pin, ...pin.replies].some(
+          ({ id }) => needsRetry(dispatches[id]) && !sending.has(id),
+        );
         return (
           <button
-            key={thread.threadId}
+            key={pin.id}
             type="button"
             className="pin"
-            style={position(point, index * 26)}
-            data-resolved={thread.resolved || undefined}
-            data-orphaned={thread.orphaned || undefined}
-            aria-pressed={thread.threadId === active}
-            aria-label={`Show comment ${thread.number}`}
-            onClick={() => onSelect(thread)}
+            style={position(point)}
+            data-kind={pin.kind}
+            data-status={pin.status}
+            data-orphaned={pin.orphaned || undefined}
+            data-retry={retry || undefined}
+            aria-pressed={pin.id === active}
+            aria-label={`${pinStatus(pin)}: ${pin.body}${retry ? " (not delivered)" : ""}`}
+            onClick={() => onSelect(pin.id)}
           >
-            <span>{thread.number}</span>
+            <span>
+              <Icon name={pinIcon(pin)} />
+            </span>
           </button>
         );
       })}
-      {draft && (
-        <div className="pin draft" style={position(draft)}>
-          <span>+</span>
+      {drafts.map((draft) => {
+        const point = targetPoint(elements, draft.target);
+        if (!point) return null;
+        return (
+          <button
+            key={draft.id}
+            type="button"
+            className="pin"
+            style={position(point)}
+            data-kind="ai_task"
+            data-status={draft.error ? "failed" : "saving"}
+            aria-pressed={draft.id === active}
+            aria-label={`${draft.error ? "Not saved" : "Saving"}: ${draft.body}`}
+            onClick={() => onSelect(draft.id)}
+          >
+            <span>
+              <Icon name={draft.error ? "alert" : "spark"} />
+            </span>
+          </button>
+        );
+      })}
+      {composing && (
+        <div className="pin" data-status="new" style={position(composing)}>
+          <span>
+            <Icon name="spark" />
+          </span>
         </div>
       )}
-    </div>
-  );
-}
-
-export function PointPicker({
-  api,
-  onPick,
-  onCancel,
-}: {
-  api: ExcalidrawImperativeAPI;
-  onPick: (point: Point) => void;
-  onCancel: () => void;
-}) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCancel();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onCancel]);
-
-  return (
-    <div
-      className="point-picker"
-      onPointerUp={({ clientX, clientY }) =>
-        onPick(viewportCoordsToSceneCoords({ clientX, clientY }, api.getAppState()))
-      }
-    >
-      <div className="point-hint" onPointerUp={(event) => event.stopPropagation()}>
-        Select a point on the board
-        <button type="button" className="button" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
     </div>
   );
 }

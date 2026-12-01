@@ -1,11 +1,36 @@
 import { z } from "zod";
-import { boardMetadata, commentEvents, feedbackTargetsJson, httpUrl } from "./app";
+import {
+  boardMetadata,
+  commentEvents,
+  feedbackTargetsJson,
+  httpUrl,
+  libraryItemFields,
+} from "./app";
 import { LAYOUT_DIAGNOSTIC_LIMIT, layoutDiagnostic } from "./layout";
-import { counter, elementType, id, sha256 } from "./primitives";
+import {
+  bounds,
+  counter,
+  elementType,
+  id,
+  noInlineBase64,
+  origin,
+  referenceFrameMeta,
+  sha256,
+  shortText,
+} from "./primitives";
 
 export * from "./app";
 export * from "./layout";
-export { counter, elementType, id, sha256 } from "./primitives";
+export {
+  type Bounds,
+  counter,
+  elementType,
+  id,
+  noInlineBase64,
+  origin,
+  referenceFrameMeta,
+  sha256,
+} from "./primitives";
 
 export const ASSET_LIMIT = 15 * 1024 * 1024;
 export const REST_LIMIT = 16 * 1024 * 1024;
@@ -24,7 +49,7 @@ function hasUnsupportedData(value: unknown): boolean {
     if (!entry) break;
     const [next, depth] = entry;
     if (depth > 64) return true;
-    if (typeof next === "string" && /data:[^,\s]{0,255};base64,/i.test(next)) return true;
+    if (typeof next === "string" && !noInlineBase64(next)) return true;
     if (typeof next === "object" && next !== null) {
       for (const child of Object.values(next)) values.push([child, depth + 1]);
     }
@@ -104,6 +129,12 @@ export const liveElement = storedLiveElement
     for (const field of ["x", "y", "width", "height"] as const) {
       requireField(field, el[field] !== undefined);
     }
+    const whiteboard = el.customData?.whiteboard;
+    if (typeof whiteboard === "object" && whiteboard !== null && "ref" in whiteboard) {
+      for (const issue of referenceFrameMeta.safeParse(whiteboard.ref).error?.issues ?? []) {
+        ctx.addIssue({ ...issue, path: ["customData", "whiteboard", "ref", ...issue.path] });
+      }
+    }
     // Previously stored scenes still use the read schema above.
     const rendering = rendererFields.safeParse(el);
     if (!rendering.success) {
@@ -154,6 +185,32 @@ export const liveElement = storedLiveElement
       ? { ...el, name: null }
       : el,
   );
+
+const libraryElements = liveElement.array().min(1).max(500);
+export const libraryItem = libraryItemFields.extend({
+  id,
+  elements: libraryElements,
+  createdAt: counter,
+  updatedAt: counter,
+});
+export const createLibraryItem = libraryItemFields.extend({
+  category: libraryItemFields.shape.category.default(""),
+  elements: libraryElements,
+});
+export const patchLibraryItem = libraryItemFields
+  .extend({ elements: libraryElements })
+  .partial()
+  .refine(
+    ({ name, category, elements }) =>
+      name !== undefined || category !== undefined || elements !== undefined,
+    "Provide a change",
+  );
+export const libraryListResponse = z.object({
+  items: libraryItem.array(),
+  categories: libraryItemFields.shape.category.array(),
+  total: counter,
+  nextOffset: counter.nullable(),
+});
 
 export function normalizeStoredElement<T extends z.infer<typeof storedLiveElement>>(el: T): T {
   const normalized: Record<string, unknown> = { ...el };
@@ -217,7 +274,7 @@ export function layerIdOf(element: LiveElement): string {
 export function originOf(element: LiveElement): string | undefined {
   const whiteboard = element.customData?.whiteboard;
   return typeof whiteboard === "object" && whiteboard !== null && "origin" in whiteboard
-    ? id.safeParse(whiteboard.origin).data
+    ? origin.safeParse(whiteboard.origin).data
     : undefined;
 }
 
@@ -241,9 +298,10 @@ const updateGeometry = {
   width: dimension.optional(),
   height: dimension.optional(),
   frameId: id.nullable().optional(),
-  origin: id.optional(),
+  origin: origin.optional(),
 };
 const operationIdentity = { id, expectedVersion: counter.optional() };
+const arrowhead = z.enum(["arrow", "triangle", "diamond", "diamond_outline"]).nullable();
 const geometry = {
   ...operationIdentity,
   ...updateGeometry,
@@ -253,7 +311,7 @@ const geometry = {
 export const agentOperation = z.discriminatedUnion("type", [
   z.object({
     ...geometry,
-    type: z.literal("box"),
+    type: z.enum(["box", "diamond", "ellipse"]),
     text: z.string().optional(),
     textId: id.optional(),
   }),
@@ -269,8 +327,17 @@ export const agentOperation = z.discriminatedUnion("type", [
     points: z.array(point).min(2).optional(),
     startId: id.nullable().optional(),
     endId: id.nullable().optional(),
+    startArrowhead: arrowhead.optional(),
+    endArrowhead: arrowhead.optional(),
+    strokeStyle: z.enum(["solid", "dashed", "dotted"]).optional(),
+    strokeWidth: position.positive().max(8).optional(),
   }),
-  z.object({ ...geometry, type: z.literal("frame"), name: z.string().nullable().optional() }),
+  z.object({
+    ...geometry,
+    type: z.literal("frame"),
+    name: z.string().nullable().optional(),
+    ref: referenceFrameMeta.nullable().optional(),
+  }),
   z.object({ ...geometry, type: z.literal("image"), fileId: sha256 }),
   z
     .object({
@@ -280,6 +347,7 @@ export const agentOperation = z.discriminatedUnion("type", [
       expectedTextVersion: counter.optional(),
       text: z.string().optional(),
       name: z.string().nullable().optional(),
+      ref: referenceFrameMeta.nullable().optional(),
       strokeColor: z.string().optional(),
       backgroundColor: z.string().optional(),
       fillStyle: z.string().optional(),
@@ -391,6 +459,33 @@ export const ack = z.object({
 export const agentBatchResult = ack.extend({
   diagnostics: z.array(layoutDiagnostic).max(LAYOUT_DIAGNOSTIC_LIMIT),
 });
+export const mermaidSupportedTypes =
+  "Supported types: flowchart, graph, sequenceDiagram, classDiagram.";
+export const mermaidDiagramType = z.enum(["flowchart", "sequenceDiagram", "classDiagram"]);
+export const importMermaidRequest = z
+  .object({
+    source: z
+      .string()
+      .min(1, `Provide Mermaid source. ${mermaidSupportedTypes}`)
+      .max(32768)
+      .refine(noInlineBase64, "Inline Base64 data is forbidden"),
+    x: position.optional(),
+    y: position.optional(),
+    origin: origin.optional(),
+    frameTitle: shortText.optional(),
+    idempotencyKey: id.optional(),
+    expectedRevision: counter.optional(),
+  })
+  .strict();
+export const importMermaidResult = z.object({
+  boardId: id,
+  revision: counter,
+  diagramType: mermaidDiagramType,
+  createdIds: z.array(id),
+  bounds,
+  diagnostics: z.array(layoutDiagnostic).max(LAYOUT_DIAGNOSTIC_LIMIT),
+});
+export type ImportMermaidRequest = z.infer<typeof importMermaidRequest>;
 export type AgentBatchResult = z.infer<typeof agentBatchResult>;
 export const serverEvent = z.discriminatedUnion("type", [
   ack,

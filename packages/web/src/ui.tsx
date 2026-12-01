@@ -4,6 +4,7 @@ import {
   type ReactNode,
   createContext,
   useContext,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -17,6 +18,25 @@ export const useReport = () => useContext(ReportContext);
 
 export function message(error: unknown) {
   return error instanceof Error && error.message ? error.message : "Something went wrong.";
+}
+
+/** Handles Escape wherever the focus is, after anything that is open above. */
+export function useEscape(active: boolean, onEscape: () => void) {
+  const handler = useRef(onEscape);
+  useEffect(() => {
+    handler.current = onEscape;
+  });
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      if (document.querySelector("dialog[open], :popover-open")) return;
+      handler.current();
+    };
+    // Excalidraw stops this event while the canvas has the focus.
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [active]);
 }
 
 /** Runs one action at a time and keeps its error for display. */
@@ -128,7 +148,7 @@ export function Segments<T extends string>({
 }: {
   label: string;
   value: T;
-  options: readonly { value: T; label: string; count?: number; disabled?: boolean }[];
+  options: readonly { value: T; label: string }[];
   onChange: (value: T) => void;
 }) {
   const name = useId();
@@ -141,15 +161,9 @@ export function Segments<T extends string>({
             type="radio"
             name={name}
             checked={value === option.value}
-            disabled={option.disabled}
             onChange={() => onChange(option.value)}
-            // Picking "Point" again restarts placement.
-            onClick={() => value === option.value && onChange(option.value)}
           />
-          <span>
-            {option.label}{" "}
-            {option.count !== undefined && <span className="count">{option.count}</span>}
-          </span>
+          <span>{option.label}</span>
         </label>
       ))}
     </fieldset>

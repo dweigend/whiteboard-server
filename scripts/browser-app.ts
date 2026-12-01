@@ -8,8 +8,11 @@ import {
   agentBatchResult,
   boardComment,
   boardMetadata,
+  boardSummary,
   feedbackDelivery,
   feedbackEnvelope,
+  libraryListResponse,
+  originOf,
   project,
   scene,
   sendFeedback,
@@ -21,25 +24,14 @@ const token = "browser-fixture";
 const shots = process.env.BROWSER_SCREENSHOTS;
 const directory = await mkdtemp(join(tmpdir(), "whiteboard-app-"));
 
-type Delivery = { type: string; envelope: string; png?: Uint8Array };
-const received: Delivery[] = [];
+const received: string[] = [];
 let receiverStatus = 200;
 const receiver = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(req) {
-    const type = req.headers.get("content-type") ?? "";
-    if (type.startsWith("multipart/form-data")) {
-      const form = await req.formData();
-      const file = form.get("screenshot");
-      received.push({
-        type: "multipart",
-        envelope: String(form.get("envelope")),
-        png: file instanceof Blob ? new Uint8Array(await file.arrayBuffer()) : undefined,
-      });
-    } else {
-      received.push({ type: "json", envelope: await req.text() });
-    }
+    assert.equal(req.headers.get("content-type"), "application/json");
+    received.push(await req.text());
     return new Response(null, { status: receiverStatus });
   },
 });
@@ -50,11 +42,20 @@ const server = startServer({
   AUTH_MODE: "token",
   WHITEBOARD_API_TOKEN: token,
   FEEDBACK_TARGETS_JSON: JSON.stringify([
-    { id: "coding-agent", name: "Coding agent", url: receiver.url.href, secret },
-    { id: "triage", name: "Triage automation", url: receiver.url.href, format: "json" },
+    // The Magic Pen must skip this target, because its agents expect a form.
+    { id: "archive", name: "Archive", url: receiver.url.href, format: "multipart" },
+    { id: "drawing-agent", name: "Drawing agent", url: receiver.url.href, format: "json", secret },
   ]),
 });
 const origin = server.url.origin;
+// Most installations have no webhook. Agents then find their tasks over MCP.
+const quietDirectory = await mkdtemp(join(tmpdir(), "whiteboard-quiet-"));
+const quiet = startServer({
+  DATA_DIR: quietDirectory,
+  PORT: "0",
+  AUTH_MODE: "token",
+  WHITEBOARD_API_TOKEN: token,
+});
 
 async function get(path: string): Promise<unknown> {
   const response = await fetch(origin + path, { headers: { Authorization: `Bearer ${token}` } });
@@ -68,8 +69,8 @@ const deliveriesOf = async (id: string) =>
   feedbackDelivery.array().parse(await get(`/api/boards/${id}/feedback`));
 
 /** Connects like an external agent: over HTTP MCP, with nothing but the URL and the token. */
-async function connectAgent() {
-  const client = new WhiteboardClient({ url: origin, token });
+async function connectAgent(url = origin) {
+  const client = new WhiteboardClient({ url, token });
   const protocolVersion = "2025-11-25";
   let id = 0;
   async function rpc(method: string, params: Record<string, unknown>, version?: string) {
@@ -108,7 +109,8 @@ async function screenshot(page: Page, name: string) {
   if (!shots) return;
   await mkdir(shots, { recursive: true });
   // Let transitions finish and move the pointer away from hover states.
-  await page.mouse.move(720, 899);
+  const size = page.viewportSize();
+  if (size) await page.mouse.move(size.width / 2, size.height - 1);
   await page.waitForTimeout(800);
   await page.screenshot({ path: join(shots, `${name}.png`) });
 }
@@ -120,10 +122,25 @@ const connected = (page: Page) =>
   );
 const boardOf = (page: Page) => new URL(page.url()).pathname.split("/").at(-1) ?? "";
 const sidebar = (page: Page) => page.getByRole("navigation", { name: "Boards" });
-const comments = (page: Page) => page.getByRole("complementary", { name: "Comments" });
 const dialog = (page: Page, name: string | RegExp) => page.getByRole("dialog", { name });
+const title = (page: Page, name: string) => page.getByRole("heading", { level: 1, name });
+
+async function openBoards(page: Page) {
+  if (await sidebar(page).isVisible()) return;
+  await page.getByRole("button", { name: /^Show boards/ }).click();
+  await sidebar(page).waitFor();
+}
+
+async function switchTo(page: Page, name: string) {
+  await openBoards(page);
+  await sidebar(page).getByRole("link", { name }).click();
+  await title(page, name).waitFor();
+  await sidebar(page).waitFor({ state: "hidden" });
+  await connected(page);
+}
 
 async function createBoard(page: Page, name: string, projectName: string, target?: string) {
+  await openBoards(page);
   await sidebar(page)
     .getByRole("button", { name: `Actions for project ${projectName}` })
     .click();
@@ -136,12 +153,13 @@ async function createBoard(page: Page, name: string, projectName: string, target
   await form.getByRole("button", { name: "Create board" }).click();
   await form.waitFor({ state: "hidden" });
   await until(() => page.url() !== before, `navigation to ${name}`);
-  await page.getByRole("heading", { level: 1, name }).waitFor();
+  await title(page, name).waitFor();
   await connected(page);
   return boardOf(page);
 }
 
 async function boardAction(page: Page, board: string, action: string) {
+  await openBoards(page);
   await sidebar(page)
     .getByRole("button", { name: `Actions for board ${board}` })
     .click();
@@ -195,59 +213,68 @@ async function holdPost(page: Page, path: string) {
   };
 }
 
-/** Clicks a labelled shape on a board that was just opened and fitted at 100%. */
-async function selectShape(page: Page, boardId: string, label: string) {
+/** Converts board coordinates to the screen, for a board that was just opened at 100%. */
+async function screenMap(page: Page, boardId: string, base = origin) {
+  const response = await fetch(`${base}/api/boards/${boardId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const { elements } = scene.parse(await response.json());
+  const xs = elements.flatMap(({ x = 0, width = 0, points }) =>
+    points ? points.map(([dx]) => x + dx) : [x, x + width],
+  );
+  const ys = elements.flatMap(({ y = 0, height = 0, points }) =>
+    points ? points.map(([, dy]) => y + dy) : [y, y + height],
+  );
+  const canvas = await page.locator(".excalidraw canvas.interactive").boundingBox();
+  assert.ok(canvas);
+  const originX = canvas.x + canvas.width / 2 - (Math.min(...xs) + Math.max(...xs)) / 2;
+  const originY = canvas.y + canvas.height / 2 - (Math.min(...ys) + Math.max(...ys)) / 2;
+  return (x: number, y: number) => ({ x: originX + x, y: originY + y });
+}
+type ToScreen = Awaited<ReturnType<typeof screenMap>>;
+
+async function reopen(page: Page, boardId: string, base = origin) {
+  await page.goto(`${base}/boards/${boardId}`);
+  await connected(page);
+  await page.waitForTimeout(300);
+  return screenMap(page, boardId, base);
+}
+
+async function selectAt(page: Page, { x, y }: { x: number; y: number }) {
+  await page.locator(".excalidraw").focus();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("v");
+  await page.mouse.click(x, y);
+}
+
+/** Clicks beside the label of a shape, because a label click can start text editing. */
+async function selectShape(page: Page, boardId: string, label: string, toScreen: ToScreen) {
   const { elements } = await snapshot(boardId);
   const text = elements.find((el) => el.type === "text" && el.text === label);
   const shape = elements.find((el) => el.id === text?.containerId);
   assert.ok(shape, `shape labelled ${label}`);
-  const bounds = {
-    left: Number.POSITIVE_INFINITY,
-    top: Number.POSITIVE_INFINITY,
-    right: Number.NEGATIVE_INFINITY,
-    bottom: Number.NEGATIVE_INFINITY,
-  };
-  for (const el of elements) {
-    const xs = el.points?.map(([x]) => x) ?? [0, el.width ?? 0];
-    const ys = el.points?.map(([, y]) => y) ?? [0, el.height ?? 0];
-    bounds.left = Math.min(bounds.left, (el.x ?? 0) + Math.min(...xs));
-    bounds.right = Math.max(bounds.right, (el.x ?? 0) + Math.max(...xs));
-    bounds.top = Math.min(bounds.top, (el.y ?? 0) + Math.min(...ys));
-    bounds.bottom = Math.max(bounds.bottom, (el.y ?? 0) + Math.max(...ys));
-  }
-  const canvas = await page.locator(".excalidraw canvas.interactive").boundingBox();
-  assert.ok(canvas);
-  await page.locator(".excalidraw").focus();
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("v");
-  // Click beside the label, near the left edge, because a label click can start text editing.
-  await page.mouse.click(
-    canvas.x + canvas.width / 2 + (shape.x ?? 0) + 10 - (bounds.left + bounds.right) / 2,
-    canvas.y +
-      canvas.height / 2 +
-      (shape.y ?? 0) +
-      (shape.height ?? 0) / 2 -
-      (bounds.top + bounds.bottom) / 2,
-  );
-  return shape.id;
+  const { x = 0, y = 0, width = 0, height = 0 } = shape;
+  await selectAt(page, toScreen(x + 10, y + height / 2));
+  return { id: shape.id, x, y, width, height };
 }
+
+const pins = (page: Page) => page.locator("button.pin");
+const pin = (page: Page, text: string) =>
+  page.locator("button.pin").and(page.getByRole("button", { name: text }));
+const pinStatus = (page: Page, text: string) => pin(page, text).getAttribute("data-status");
+const composer = (page: Page) => page.getByRole("region", { name: "Ask AI" });
+const card = (page: Page) => page.locator(".pin-card");
+const queueButton = (page: Page) => page.getByRole("button", { name: /^AI tasks/ });
+const library = (page: Page) => page.getByRole("complementary", { name: "Library" });
 
 const diagram = `flowchart LR
   Web[Web app] -->|WebSocket| API[Board API]
   Agent[Coding agent] -->|REST| API
   API --> DB[SQLite]
-  API --> Files[Asset store]
-  style Web fill:#e3e2fe,stroke:#6965db,color:#1b1b1f
-  style Agent fill:#fff3bf,stroke:#c98500,color:#1b1b1f
-  style API fill:#d3f9d8,stroke:#2b8a3e,color:#1b1b1f
-  style DB fill:#e7f5ff,stroke:#1971c2,color:#1b1b1f
-  style Files fill:#e7f5ff,stroke:#1971c2,color:#1b1b1f`;
+  API --> Files[Asset store]`;
 
-const checkoutDiagram = `flowchart LR
-  Cart --> Payment --> Receipt
-  style Cart fill:#e7f5ff,stroke:#1971c2,color:#1b1b1f
-  style Payment fill:#e3e2fe,stroke:#6965db,color:#1b1b1f
-  style Receipt fill:#d3f9d8,stroke:#2b8a3e,color:#1b1b1f`;
+const checkoutDiagram = `flowchart TD
+  Cart --> Payment --> Receipt`;
 
 try {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
@@ -262,16 +289,16 @@ try {
 
     const problems: string[] = [];
     const external = new Set<string>();
-    function watch(page: Page) {
+    function watch(page: Page, home = origin) {
       page.on("pageerror", (error) => problems.push(error.message));
       page.on("console", (entry) => {
         const text = entry.text();
-        if (entry.type() === "error" && !/status of (?:404|409|502)/.test(text))
+        if (entry.type() === "error" && !/status of (?:401|404|409|502)/.test(text))
           problems.push(text);
       });
       page.on("request", (request) => {
         const { protocol, origin: source } = new URL(request.url());
-        if (/^https?:$/.test(protocol) && source !== origin) external.add(request.url());
+        if (/^https?:$/.test(protocol) && source !== home) external.add(request.url());
       });
       page.on("websocket", (socket) => {
         const check = ({ payload }: { payload: string | Buffer }) => {
@@ -296,10 +323,69 @@ try {
     await page.goto(origin);
     await connected(page);
 
+    // Nothing but the board and its tools
+    const viewport = page.viewportSize();
+    const canvasBox = await page.locator(".excalidraw canvas.interactive").boundingBox();
+    assert.deepEqual(canvasBox, { x: 0, y: 0, ...viewport }, "the canvas fills the window");
+    assert.equal(await page.locator("header:visible").count(), 0, "no header bar");
+    assert.equal(await page.getByRole("complementary").count(), 0, "no side panels");
+    assert.ok(await sidebar(page).isHidden(), "boards are closed by default");
+    const externalLinks = () => page.locator('a[href^="http"]:visible').count();
+    const menuButton = page.locator(".main-menu-trigger");
+    await menuButton.click();
+    const menu = page.locator(".dropdown-menu");
+    for (const item of ["Export image...", "Find on canvas", "Show grid", "Dark mode"]) {
+      await menu.getByText(item, { exact: true }).waitFor();
+    }
+    await menu.getByText("Canvas background").waitFor();
+    assert.equal(await menu.locator("a").count(), 0);
+    assert.doesNotMatch(await menu.innerText(), /excalidraw|github|follow|discord|\bx\b|help/i);
+    await menu.getByText("Show grid").click();
+    await menuButton.click();
+    await menu.getByText("Hide grid").click();
+    await menuButton.click();
+    await menu.getByText("Dark mode").click();
+    const darkMode = () =>
+      page.evaluate(
+        () =>
+          document.documentElement.dataset.theme === "dark" &&
+          !!document.querySelector(".excalidraw.theme--dark"),
+      );
+    await until(darkMode, "dark mode everywhere");
+    await page.reload();
+    await connected(page);
+    assert.ok(await darkMode(), "a reload keeps dark mode");
+    await menuButton.click();
+    await menu.getByText("Light mode").click();
+    await until(async () => !(await darkMode()), "light mode again");
+
+    // Excalidraw's community library can't be reached from anywhere
+    const upstreamLibrary = page.locator(".default-sidebar-trigger, .sidebar-triggers");
+    assert.equal(await upstreamLibrary.locator("visible=true").count(), 0);
+    await menuButton.click();
+    await menu.getByText("Find on canvas").click();
+    await page.locator(".default-sidebar").getByPlaceholder("Find text on canvas").waitFor();
+    assert.equal(await upstreamLibrary.locator("visible=true").count(), 0);
+    assert.equal(await page.getByText("Browse libraries").count(), 0);
+    await page.locator(".default-sidebar .sidebar__close").click();
+    await page.locator(".excalidraw").focus();
+    await page.keyboard.press("?");
+    await page.getByText("Keyboard shortcuts").first().waitFor();
+    assert.equal(await externalLinks(), 0, "help doesn't link to other sites");
+    await page.keyboard.press("Escape");
+
     // Projects and boards
-    await page.getByRole("button", { name: "Show boards" }).click();
+    await openBoards(page);
     await sidebar(page).getByRole("button", { name: "New project" }).click();
     const newProject = dialog(page, "New project");
+    // Escape closes the dialog first and keeps the drawer.
+    await page.keyboard.press("Escape");
+    await newProject.waitFor({ state: "hidden" });
+    assert.ok(await sidebar(page).isVisible());
+    await page.keyboard.press("Escape");
+    await sidebar(page).waitFor({ state: "hidden" });
+    await openBoards(page);
+    await sidebar(page).getByRole("button", { name: "New project" }).click();
     await newProject.getByLabel("Name").fill("Studio");
     await newProject.getByRole("button", { name: "Create project" }).click();
     await newProject.waitFor({ state: "hidden" });
@@ -315,19 +401,16 @@ try {
     assert.equal(engine.parentId, studio.id);
 
     const moodboard = await createBoard(page, "Moodboard", "Studio");
+    assert.ok(await sidebar(page).isHidden(), "a new board opens without the drawer");
     const mockups = await createBoard(page, "Settings mockup", "Studio");
-    const architecture = await createBoard(
-      page,
-      "Sync architecture",
-      "Drawing engine",
-      "Coding agent",
-    );
+    const architecture = await createBoard(page, "Sync architecture", "Drawing engine", "Archive");
     const boards = async () =>
       boardMetadata.array().parse(await get("/api/boards?includeArchived=true"));
     const saved = (await boards()).find(({ id }) => id === architecture);
     assert.equal(saved?.projectId, engine.id);
-    assert.equal(saved?.feedbackTargetId, "coding-agent");
+    assert.equal(saved?.feedbackTargetId, "archive");
 
+    await openBoards(page);
     const link = (name: string) => sidebar(page).getByRole("link", { name });
     const search = sidebar(page).getByLabel("Search boards");
     await search.fill("moodbo");
@@ -350,47 +433,49 @@ try {
     await settings.getByLabel("Name").fill("Settings screen");
     await settings.getByRole("button", { name: "Save" }).click();
     await link("Settings screen").waitFor();
+    await settings.waitFor({ state: "hidden" });
 
     // A switch saves pending edits and resets the editor
-    await link("Moodboard").click();
-    await page.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
+    await switchTo(page, "Moodboard");
     assert.equal(boardOf(page), moodboard);
-    await connected(page);
+    await page.getByRole("button", { name: "Show boards, current board: Moodboard" }).waitFor();
+    await openBoards(page);
     await draw(page);
-    await link("Settings screen").click();
-    await page.getByRole("heading", { level: 1, name: "Settings screen" }).waitFor();
+    await sidebar(page).waitFor({ state: "hidden" });
+    await switchTo(page, "Settings screen");
     assert.equal((await snapshot(moodboard)).elements.length, 1, "edit saved before the switch");
-    await connected(page);
     await page.locator(".excalidraw").focus();
     await page.keyboard.press("Control+z");
     assert.equal((await snapshot(mockups)).elements.length, 0, "boards do not share state");
     await page.goBack();
-    await page.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
+    await title(page, "Moodboard").waitFor();
     await connected(page);
     await page.goForward();
-    await page.getByRole("heading", { level: 1, name: "Settings screen" }).waitFor();
+    await title(page, "Settings screen").waitFor();
     await connected(page);
 
     // Unsaved edits block the switch until the operator decides
     holdEdits = true;
     await draw(page);
     const unsaved = dialog(page, "Leave without saving?");
+    await openBoards(page);
     await link("Moodboard").click();
     await unsaved.getByRole("button", { name: "Stay on this board" }).click();
     assert.equal(boardOf(page), mockups);
     await page.evaluate(() => history.back());
     await unsaved.getByRole("button", { name: "Stay on this board" }).click();
     await until(() => boardOf(page) === mockups, "Back keeps the open board in the URL");
-    assert.ok(await page.getByRole("heading", { level: 1, name: "Settings screen" }).isVisible());
+    await title(page, "Settings screen").waitFor();
     holdEdits = false;
     for (const forward of held.splice(0)) forward();
     await connected(page);
     assert.equal((await snapshot(mockups)).elements.length, 1, "held edit was kept and saved");
     holdEdits = true;
     await draw(page, -300);
+    await openBoards(page);
     await link("Moodboard").click();
     await unsaved.getByRole("button", { name: "Discard and leave" }).click();
-    await page.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
+    await title(page, "Moodboard").waitFor();
     holdEdits = false;
     held.length = 0;
     await connected(page);
@@ -400,98 +485,64 @@ try {
     const rejectedEdit = page.getByRole("alert").getByText("Inline Base64 data");
     await paste(page, "data:image/png;base64,AAAA");
     await rejectedEdit.waitFor();
+    await openBoards(page);
     await link("Settings screen").click();
     await unsaved.getByRole("button", { name: "Stay on this board" }).click();
     assert.equal(boardOf(page), moodboard);
     await page.locator(".excalidraw").focus();
     await page.keyboard.press("Control+z");
-    await link("Settings screen").click();
-    await page.getByRole("heading", { level: 1, name: "Settings screen" }).waitFor();
-    await connected(page);
+    await switchTo(page, "Settings screen");
     await paste(page, "data:image/png;base64,AAAA");
     await rejectedEdit.waitFor();
+    await openBoards(page);
     await link("Moodboard").click();
     await unsaved.getByRole("button", { name: "Discard and leave" }).click();
-    await page.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
+    await title(page, "Moodboard").waitFor();
     await connected(page);
     for (const id of [moodboard, mockups]) {
       assert.equal((await snapshot(id)).elements.length, 1, "rejected edit was not saved");
     }
 
-    // Excalidraw's own Mermaid menu and paste never add an image that can't be saved
-    const pie = 'pie title Time\n  "Drawing" : 70\n  "Talking" : 30';
+    // Diagrams come from agents. Pasted Mermaid code stays text, and the menu entry is gone
     const scratch = await createBoard(page, "Mermaid paste", "Studio");
-    await paste(page, pie);
+    await paste(page, 'pie title Time\n  "Drawing" : 70\n  "Talking" : 30');
     const pasted = await until(async () => {
       const { elements } = await snapshot(scratch);
       return elements.length ? elements : undefined;
     }, "pasted Mermaid code reached the server");
-    const onlyText = (elements: { type: string }[]) =>
-      assert.ok(
-        elements.every(({ type }) => type === "text"),
-        "Mermaid code stays text",
-      );
-    onlyText(pasted);
+    assert.ok(
+      pasted.every(({ type }) => type === "text"),
+      "Mermaid code stays text",
+    );
     await page.locator(".excalidraw").focus();
     await page.keyboard.press("Escape");
     await page.getByTitle("More tools").click();
-    await page.getByText("Mermaid to Excalidraw", { exact: true }).click();
-    const upstream = page.locator(".ttd-dialog");
-    await upstream.locator("textarea").fill(pie);
-    await upstream.getByText("Use the Mermaid button above the board instead.").waitFor();
-    await upstream.getByRole("button", { name: "Insert" }).click();
-    await page.waitForTimeout(500);
-    if (await upstream.isVisible()) await page.keyboard.press("Escape");
-    await upstream.waitFor({ state: "hidden" });
+    await page.getByText("Frame tool", { exact: true }).waitFor();
+    await page.getByText("Laser pointer", { exact: true }).waitFor();
+    for (const entry of ["Mermaid to Excalidraw", "Generate", "Web Embed"]) {
+      assert.ok(await page.getByText(entry, { exact: true }).isHidden(), entry);
+    }
+    await page.keyboard.press("Escape");
     await connected(page);
     assert.equal(await page.locator(".message").count(), 0, "no edit was rejected");
-    onlyText((await snapshot(scratch)).elements);
-    // A local image that can't be saved would open the unsaved changes dialog here.
-    await link("Moodboard").click();
-    await page.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
+    await switchTo(page, "Moodboard");
     await boardAction(page, "Mermaid paste", "Delete…");
     await dialog(page, "Delete “Mermaid paste”?")
       .getByRole("button", { name: "Delete board" })
       .click();
     await link("Mermaid paste").waitFor({ state: "hidden" });
 
-    // Mermaid import, live in a second tab
-    await link("Sync architecture").click();
-    await page.getByRole("heading", { level: 1, name: "Sync architecture" }).waitFor();
-    await connected(page);
+    // An agent imports a diagram, live in two tabs
+    await switchTo(page, "Sync architecture");
     const other = await context.newPage();
     watch(other);
     await other.goto(`${origin}/boards/${architecture}`);
     await connected(other);
     const loads: string[] = [];
     other.on("framenavigated", (frame) => loads.push(frame.url()));
-
-    const importButton = page.getByRole("button", { name: "Import Mermaid diagram" });
-    await importButton.click();
-    const mermaid = dialog(page, "Import Mermaid diagram");
-    const code = mermaid.getByLabel("Mermaid code");
-    const insert = mermaid.getByRole("button", { name: "Insert diagram" });
-    await code.fill("flowchart LR\n  A[Open --> B");
-    await mermaid.getByRole("alert").getByText("This diagram can't be read").waitFor();
-    await screenshot(page, "extra-mermaid-error");
-    assert.ok(await insert.isDisabled());
-    await code.fill(diagram);
-    await mermaid.getByRole("alert").waitFor({ state: "hidden" });
-    await mermaid.locator(".mermaid-canvas canvas").waitFor();
-    await until(() => insert.isEnabled(), "valid Mermaid code can be inserted");
-    await code.press("Control+Home");
-    await screenshot(page, "04-desktop-mermaid");
-    await insert.click();
-    await mermaid.waitFor({ state: "hidden" });
-    const labels = ["Web app", "Board API", "Coding agent", "SQLite", "Asset store"];
-    const stored = await until(async () => {
-      const { elements } = await snapshot(architecture);
-      const text = new Set(elements.map((el) => el.text));
-      return labels.every((label) => text.has(label)) ? elements : undefined;
-    }, "Mermaid elements reached the server");
-    assert.equal(stored.filter(({ type }) => type === "arrow").length, 4);
-    // The default is the fill of the "Board API" shape.
-    const painted = (target: Page, color = 0xd3f9d8) =>
+    const client = new WhiteboardClient({ url: origin, token });
+    await client.importMermaid(architecture, { source: diagram });
+    const painted = (target: Page, color: number) =>
       target.locator(".excalidraw canvas.static").evaluate((el, rgb) => {
         if (!(el instanceof HTMLCanvasElement)) return false;
         const data = el.getContext("2d")?.getImageData(0, 0, el.width, el.height).data;
@@ -502,434 +553,279 @@ try {
         }
         return false;
       }, color);
-    await until(() => painted(page), "diagram painted in the importing tab");
-    await connected(page);
-    await other
-      .getByRole("button", { name: "Scroll back to content" })
-      .click({ timeout: 1500 })
-      .catch(() => {});
-    await until(() => painted(other), "diagram painted live in the second tab");
+    for (const target of [page, other]) {
+      await target
+        .getByRole("button", { name: "Scroll back to content" })
+        .click({ timeout: 1500 })
+        .catch(() => {});
+      await until(() => painted(target, 0x1e1e1e), "diagram painted live");
+    }
     assert.deepEqual(loads, []);
-
-    // Diagram types without native shapes become a stored image, never inline data
-    await page.getByRole("link", { name: "Moodboard" }).click();
-    await page.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
-    await connected(page);
-    await importButton.click();
-    await code.fill(pie);
-    await mermaid.getByText("This diagram type is inserted as a single image.").waitFor();
-    await insert.click();
-    await mermaid.waitFor({ state: "hidden" });
-    const image = await until(
-      async () => (await snapshot(moodboard)).elements.find(({ type }) => type === "image"),
-      "image diagram reached the server",
-    );
-    assert.ok(image.fileId);
-    const asset = await context.request.get(`${origin}/api/assets/${image.fileId}`);
-    assert.equal(asset.headers()["content-type"], "image/svg+xml");
-    await connected(page);
-    await screenshot(page, "extra-mermaid-image");
-
-    // Comments
-    await page.getByRole("link", { name: "Sync architecture" }).click();
-    await page.getByRole("heading", { level: 1, name: "Sync architecture" }).waitFor();
-    await connected(page);
-    await screenshot(page, "01-desktop-workspace");
-    await page.getByRole("button", { name: "Hide boards" }).click();
-    await page.reload();
-    await connected(page);
-    await page.getByRole("button", { name: "Comments, 0 open" }).click();
-    await comments(page).getByText("No comments yet.").waitFor();
-    await other.getByRole("button", { name: "Comments, 0 open" }).click();
-
-    await page.getByRole("button", { name: "Close comments" }).click();
-    await page.waitForTimeout(200);
-    const databaseId = await selectShape(page, architecture, "SQLite");
-    await page.getByRole("button", { name: "Comments, 0 open" }).click();
-    await comments(page).getByText("On Rectangle “SQLite”").waitFor();
-    await comments(page).getByLabel("New comment").fill("Is WAL mode on for the online backup?");
-    await comments(page).getByRole("button", { name: "Comment", exact: true }).click();
-    const firstThread = (target: Page) =>
-      comments(target).getByRole("listitem", { name: "Comment 1", exact: true });
-    await firstThread(page).getByRole("button", { name: "Rectangle “SQLite”" }).waitFor();
-    const [root] = await commentsOf(architecture);
-    assert.equal(root?.anchor.type === "element" && root.anchor.elementId, databaseId);
-
-    await firstThread(other).getByText("Is WAL mode on for the online backup?").waitFor();
-    await other.getByRole("button", { name: "Comments, 1 open" }).waitFor();
-    await firstThread(other).getByRole("button", { name: "Reply" }).click();
-    await firstThread(other).getByLabel("Reply to comment 1").fill("Yes. VACUUM INTO copies it.");
-    await firstThread(other).getByRole("button", { name: "Reply" }).click();
-    await firstThread(page).getByText("Yes. VACUUM INTO copies it.").waitFor();
-
-    await firstThread(other).getByRole("button", { name: "Resolve" }).click();
-    await page.getByRole("button", { name: "Comments, 0 open" }).waitFor();
-    await comments(page).getByText("Every comment is resolved.").waitFor();
-    assert.ok((await commentsOf(architecture)).every(({ resolved }) => resolved));
-    await comments(page)
-      .getByRole("radio", { name: /^Resolved/ })
-      .click();
-    await firstThread(page).getByRole("button", { name: "Reopen" }).click();
-    await other.getByRole("button", { name: "Comments, 1 open" }).waitFor();
-
-    await comments(page)
-      .getByRole("radio", { name: /^Board/ })
-      .click();
-    const newComment = comments(page).getByLabel("New comment");
-    const addComment = comments(page).getByRole("button", { name: "Comment", exact: true });
-    const slowComment = await holdPost(page, `/api/boards/${architecture}/comments`);
-    await newComment.fill("Use this board as the sync reference.");
-    await addComment.click();
-    await slowComment.reached;
-    await newComment.fill("Add the retry");
-    slowComment.release();
-    await page.getByRole("button", { name: "Comments, 2 open" }).waitFor();
-    await until(() => addComment.isEnabled(), "comment request finished");
-    await slowComment.stop();
-    assert.equal(await newComment.inputValue(), "Add the retry", "new text survives the request");
-    await comments(page)
-      .getByRole("radio", { name: /^Point/ })
-      .click();
-    await page.getByText("Select a point on the board").waitFor();
+    await reopen(page, architecture);
+    await page.locator(".excalidraw").focus();
+    await menuButton.click();
+    await menu.getByText("Find on canvas").waitFor();
+    await screenshot(page, "01-desktop-clean-canvas");
     await page.keyboard.press("Escape");
-    await page.getByText("Select a point on the board").waitFor({ state: "hidden" });
-    await comments(page)
-      .getByRole("radio", { name: /^Point/ })
-      .click();
-    await page.locator(".point-picker").click({ position: { x: 300, y: 640 } });
-    await comments(page).getByText("On the selected point").waitFor();
-    await comments(page).getByLabel("New comment").fill("Add the retry queue here.");
-    await comments(page).getByRole("button", { name: "Comment", exact: true }).click();
-    await other.getByRole("button", { name: "Comments, 3 open" }).waitFor();
-    assert.deepEqual(
-      (await commentsOf(architecture)).map(({ anchor }) => anchor.type),
-      ["element", "element", "board", "point"],
-    );
-    const pointThread = comments(page).getByRole("listitem", { name: "Comment 3", exact: true });
-    await pointThread.getByRole("button", { name: "Resolve" }).click();
-    await other.getByRole("button", { name: "Comments, 2 open" }).waitFor();
+    await other.close();
 
-    await comments(page).getByRole("radio", { name: /^All/ }).click();
-    await firstThread(page).getByRole("button", { name: "Rectangle “SQLite”" }).click();
-    const pin = page.getByRole("button", { name: "Show comment 1" });
-    assert.equal(await pin.getAttribute("aria-pressed"), "true");
-    await screenshot(page, "02-desktop-comments");
-
-    // Deletion in one tab marks the thread in both
-    await page.locator(".excalidraw").focus();
-    await page.keyboard.press("Delete");
-    for (const target of [page, other]) {
-      await firstThread(target).getByText("Element deleted").waitFor();
-    }
-    assert.ok((await commentsOf(architecture))[0]?.orphaned);
-    await firstThread(page).getByRole("button", { name: "Last known position" }).click();
-    await screenshot(page, "extra-comments-orphaned");
-    await page.locator(".excalidraw").focus();
-    await page.keyboard.press("Control+z");
-    await until(
-      async () => (await snapshot(architecture)).elements.some(({ id }) => id === databaseId),
-      "undo restored the commented element",
-    );
-    for (const target of [page, other]) {
-      await firstThread(target).getByText("Element deleted").waitFor({ state: "hidden" });
-      await firstThread(target).getByRole("button", { name: "Rectangle “SQLite”" }).waitFor();
-    }
-    assert.ok((await commentsOf(architecture)).every(({ orphaned }) => !orphaned));
-    await pointThread.getByRole("button", { name: "Delete comment by Operator" }).click();
-    await pointThread.getByRole("button", { name: "Delete", exact: true }).click();
-    await pointThread.waitFor({ state: "hidden" });
-    await until(
-      async () => (await commentsOf(architecture)).length === 3,
-      "comment deleted on the server",
-    );
-    await other
-      .getByRole("listitem", { name: "Comment 3", exact: true })
-      .waitFor({ state: "hidden" });
-    assert.deepEqual(loads, [], "the second tab was never reloaded");
-
-    // Send to agent
-    await connected(page);
-    await page.locator(".excalidraw").focus();
-    await page.keyboard.press("Control+a");
-    await page.keyboard.press("Shift+1");
-    await page.getByRole("button", { name: "Send to agent" }).first().click();
-    const panel = page.getByRole("complementary", { name: "Send to agent" });
-    await panel.getByText("Nothing sent yet.").waitFor();
-    assert.equal(await panel.getByLabel("Target").inputValue(), "coding-agent");
-    await panel.getByRole("radio", { name: /^Selection/ }).click();
-    await panel.getByLabel("Note").fill("Add a retry queue between the API and SQLite.");
-    const send = panel.getByRole("button", { name: "Send to agent", exact: true });
-    // Playwright can't read a request body that holds a file, so record it before it is sent.
-    const payloads: string[] = [];
-    await page.exposeFunction("recordPayload", (payload: string) => payloads.push(payload));
-    await page.evaluate(() => {
-      const { fetch } = window;
-      window.fetch = Object.assign((...args: Parameters<typeof fetch>) => {
-        const body = args[1]?.body;
-        if (body instanceof FormData) {
-          (window as unknown as { recordPayload(payload: string): void }).recordPayload(
-            String(body.get("payload")),
-          );
-        }
-        return fetch(...args);
-      }, fetch);
+    // Without a webhook, a task simply waits for an agent that works over MCP
+    const quietOrigin = quiet.url.origin;
+    const quietContext = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+    quietContext.setDefaultTimeout(10_000);
+    await quietContext.request.post(`${quietOrigin}/api/session`, {
+      headers: { Origin: quietOrigin },
+      data: { token },
     });
-    const feedbackPayload = (index: number) =>
-      sendFeedback.parse(JSON.parse(payloads[index] ?? ""));
-    await send.click();
-    await panel.getByText("Delivered to Coding agent.").waitFor();
-    const [delivered] = received;
-    assert.ok(delivered?.png);
-    assert.equal(delivered.type, "multipart");
-    assert.deepEqual([...delivered.png.slice(0, 4)], [137, 80, 78, 71]);
-    const envelope = feedbackEnvelope.parse(JSON.parse(delivered.envelope));
-    const hash = new Bun.CryptoHasher("sha256").update(delivered.png).digest("hex");
-    const current = await snapshot(architecture);
-    assert.equal(envelope.pngSha256, hash);
-    assert.equal(envelope.note, "Add a retry queue between the API and SQLite.");
-    assert.equal(envelope.boardRevision, current.revision);
-    assert.equal(envelope.comments.length, 2);
-    assert.ok(envelope.selectedIds.includes(databaseId));
-    assert.equal(envelope.screenshotScope, "selection");
-    assert.equal(envelope.selectionBounds?.padding, 24);
-    const deliveredPng = Buffer.from(delivered.png);
-    assert.deepEqual(
-      [envelope.selectionBounds.pixelWidth, envelope.selectionBounds.pixelHeight],
-      [deliveredPng.readUInt32BE(16), deliveredPng.readUInt32BE(20)],
-    );
-    const selectionPayload = feedbackPayload(0);
-    assert.equal(selectionPayload.screenshotScope, "selection");
-    assert.equal(selectionPayload.padding, 24);
-    assert.equal(
-      await panel.locator(".included dd").last().textContent(),
-      String(envelope.boardRevision),
-    );
-    assert.equal(await panel.getByLabel("Note").inputValue(), "");
-
-    receiverStatus = 503;
-    await panel.getByRole("radio", { name: /^Board/ }).click();
-    await panel.getByLabel("Note").fill("Check the arrow labels, please.");
-    await send.click();
-    await panel.getByText("Delivery failed.").waitFor();
-    const boardPayload = feedbackPayload(1);
-    assert.equal(boardPayload.screenshotScope, "board");
-    assert.deepEqual(
-      [boardPayload.pixelWidth, boardPayload.pixelHeight, boardPayload.padding],
-      [undefined, undefined, undefined],
-    );
-    const boardShot = feedbackEnvelope.parse(JSON.parse(received[1]?.envelope ?? ""));
-    assert.equal(boardShot.screenshotScope, "board");
-    assert.ok(boardShot.pngSha256 && boardShot.selectionBounds, "a selection still has bounds");
-    assert.deepEqual(
-      [
-        boardShot.selectionBounds.pixelWidth,
-        boardShot.selectionBounds.pixelHeight,
-        boardShot.selectionBounds.padding,
-      ],
-      [undefined, undefined, undefined],
-      "the board screenshot doesn't describe the selection",
-    );
-    const failed = panel.locator('.delivery[data-status="failed"]');
-    await failed.getByText("Feedback target returned HTTP 503").waitFor();
-    assert.equal((await deliveriesOf(architecture))[0]?.status, "failed");
-    await screenshot(page, "03-desktop-feedback");
-    receiverStatus = 200;
-    await failed.getByRole("button", { name: "Retry" }).click();
-    await panel.getByText("2 attempts").waitFor();
-    await failed.waitFor({ state: "hidden" });
-    await panel.getByText("Delivered to Coding agent.").waitFor();
-    assert.equal(received.length, 3);
-    assert.equal(received[1]?.envelope, received[2]?.envelope, "retry sends the same message");
-    assert.ok(received[2]?.png);
-    const deliveries = await deliveriesOf(architecture);
-    assert.deepEqual(
-      deliveries.map(({ status, attempts }) => [status, attempts]),
-      [
-        ["delivered", 2],
-        ["delivered", 1],
-      ],
-    );
-
-    await panel.getByLabel("Target").selectOption({ label: "Triage automation" });
-    await panel.getByRole("radio", { name: /^None/ }).click();
-    await panel.getByLabel("Note").fill("No screenshot needed.");
-    await send.click();
-    await panel.getByText("Delivered to Triage automation.").waitFor();
-    assert.equal(received[3]?.type, "json");
-    assert.equal(feedbackEnvelope.parse(JSON.parse(received[3].envelope)).screenshotScope, "none");
-
-    // The screenshot and the revision always belong together
-    const feedbackPath = `/api/boards/${architecture}/feedback`;
-    const statuses: number[] = [];
-    page.on("response", (response) => {
-      if (response.request().method() === "POST" && response.url().endsWith(feedbackPath)) {
-        statuses.push(response.status());
-      }
+    const quietPage = await quietContext.newPage();
+    watch(quietPage, quietOrigin);
+    const quietPosts: string[] = [];
+    quietPage.on("request", (request) => {
+      if (request.method() === "POST") quietPosts.push(new URL(request.url()).pathname);
     });
-    const note = panel.getByLabel("Note");
-    const before = await snapshot(architecture);
-    const slowFeedback = await holdPost(page, feedbackPath);
-    await panel.getByLabel("Target").selectOption("coding-agent");
-    await panel.getByRole("radio", { name: /^Board/ }).click();
-    await note.fill("Sent while another tab draws.");
-    await send.click();
-    await slowFeedback.reached;
-    await note.fill("My next message");
-    await draw(other, -100);
+    await quietPage.goto(quietOrigin);
+    await connected(quietPage);
+    await queueButton(quietPage).click();
+    await quietPage.getByText("No tasks yet.").waitFor();
+    await quietPage.getByLabel("Ask about the whole board").fill("Sketch a landing page.");
+    await quietPage.keyboard.press("Enter");
+    const quietAgent = await connectAgent(quietOrigin);
+    const openTasks = async (boardId: string, tool: typeof quietAgent) => {
+      const result = await tool("list_comments", { boardId, kind: "ai_task", status: "open" });
+      return boardComment.array().parse((result as { comments: unknown }).comments);
+    };
+    const [emptyTask] = await until(async () => {
+      const tasks = await openTasks("default", quietAgent);
+      return tasks.length ? tasks : undefined;
+    }, "a task on an empty board");
+    assert.deepEqual(emptyTask?.anchor, { type: "board" });
+    assert.equal(emptyTask.snapshotSha256, null, "an empty board has no screenshot");
+    await draw(quietPage);
+    await quietPage.keyboard.press("Shift+M");
+    await composer(quietPage).getByText("Rectangle", { exact: true }).waitFor();
+    await quietPage.keyboard.type("Make this a hero section.");
+    await quietPage.keyboard.press("Enter");
     await until(
-      async () => (await snapshot(architecture)).elements.length > before.elements.length,
-      "the other tab changed the board",
+      async () => (await pinStatus(quietPage, "Make this a hero section.")) === "open",
+      "a pin that waits for an agent",
     );
-    await connected(other);
-    slowFeedback.release();
-    await panel.getByText("Delivered to Coding agent.").waitFor();
-    await until(() => send.isEnabled(), "feedback request finished");
-    await slowFeedback.stop();
-    assert.deepEqual(statuses.splice(0), [409, 200], "a conflict is captured again once");
-    assert.equal(received.length, 5);
-    const retaken = feedbackEnvelope.parse(JSON.parse(received[4]?.envelope ?? ""));
-    const retakenPng = received[4]?.png;
-    assert.ok(retakenPng);
-    assert.equal(retaken.note, "Sent while another tab draws.");
-    assert.ok(retaken.boardRevision > before.revision);
-    assert.equal(retaken.boardRevision, (await snapshot(architecture)).revision);
-    assert.equal(
-      retaken.pngSha256,
-      new Bun.CryptoHasher("sha256").update(retakenPng).digest("hex"),
-    );
-    assert.equal(await note.inputValue(), "My next message", "new text survives the request");
-
-    await page.route(`**${feedbackPath}`, (route) =>
-      route.request().method() === "POST"
-        ? route.fulfill({ status: 409, json: { error: "Board revision has changed" } })
-        : route.continue(),
-    );
-    await send.click();
-    await panel.getByRole("alert").getByText("The board changed while").waitFor();
-    await page.unroute(`**${feedbackPath}`);
-    assert.deepEqual(statuses.splice(0), [409, 409], "a second conflict is reported");
-    assert.equal(received.length, 5);
-    assert.equal(await note.inputValue(), "My next message", "unsent text is kept");
-    await note.fill("");
-    await other.locator(".excalidraw").focus();
-    await other.keyboard.press("Control+z");
-    await until(
-      async () => (await snapshot(architecture)).elements.length === before.elements.length,
-      "the other tab undid its drawing",
-    );
-    const html = await page.content();
-    assert.ok(!html.includes(secret) && !html.includes(receiver.url.host));
-
-    // Agent chat only offers JSON targets, even if the board's default is a multipart one
-    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
-    const chat = page.getByRole("complementary", { name: "Agent chat" });
-    const chatTarget = chat.getByLabel("Target");
-    assert.equal(await chatTarget.inputValue(), "triage");
-    assert.deepEqual(await chatTarget.locator("option:enabled").allTextContents(), [
-      "Triage automation",
+    const waiting = (await openTasks("default", quietAgent)).at(-1);
+    assert.equal(waiting?.anchor.type, "element");
+    assert.ok(waiting.snapshotSha256);
+    await pin(quietPage, "Make this a hero section.").click();
+    await card(quietPage).getByText("Queued").waitFor();
+    await quietPage.waitForTimeout(300);
+    assert.equal(await quietPage.getByRole("alert").count(), 0, "no errors without a webhook");
+    assert.equal(await quietPage.locator(".delivery, [data-retry]").count(), 0);
+    assert.deepEqual(quietPosts, [
+      "/api/boards/default/comments",
+      "/api/assets",
+      "/api/boards/default/comments",
     ]);
-    await page.getByRole("button", { name: "Close agent chat" }).click();
-    const multipartOnly = await context.newPage();
-    watch(multipartOnly);
-    await multipartOnly.route("**/api/feedback-targets", (route) =>
-      route.fulfill({
-        json: [{ id: "coding-agent", name: "Coding agent", format: "multipart" }],
-      }),
-    );
-    await multipartOnly.goto(`${origin}/boards/${architecture}`);
-    await connected(multipartOnly);
-    await multipartOnly.getByRole("button", { name: "Agent chat", exact: true }).click();
-    const noJson = multipartOnly.getByRole("complementary", { name: "Agent chat" });
-    await noJson.getByText("Agent chat needs a JSON target").waitFor();
-    assert.equal(await noJson.getByRole("button", { name: "Send", exact: true }).count(), 0);
-    assert.equal(await noJson.getByLabel("Message to the agent").count(), 0);
-    await screenshot(multipartOnly, "extra-chat-no-json-target");
-    await multipartOnly.close();
+    await quietContext.close();
 
-    // Agent chat: the prompt goes out as a JSON webhook, and an agent answers over MCP
-    await page.getByRole("button", { name: "Show boards" }).click();
-    const checkout = await createBoard(
-      page,
-      "Checkout flow",
-      "Drawing engine",
-      "Triage automation",
-    );
-    await page.getByRole("button", { name: "Hide boards" }).click();
-    await importButton.click();
-    await code.fill(checkoutDiagram);
-    await insert.click();
-    await mermaid.waitFor({ state: "hidden" });
-    await until(
-      async () => (await snapshot(checkout)).elements.some(({ text }) => text === "Payment"),
-      "checkout diagram reached the server",
-    );
-    await connected(page);
-    await page.reload();
-    await connected(page);
-    await page.waitForTimeout(200);
-    const paymentId = await selectShape(page, checkout, "Payment");
-
+    // Magic Pen on a selection: the composer closes at once and the work goes on
+    const checkout = await createBoard(page, "Checkout flow", "Drawing engine", "Drawing agent");
+    await client.importMermaid(checkout, { source: checkoutDiagram });
+    const colors = ["#e8744f", "#f2c078", "#3d7068"];
+    const inspiration = await client.applyBoardOperations(checkout, {
+      idempotencyKey: "inspiration",
+      baseRevision: (await snapshot(checkout)).revision,
+      operations: [
+        {
+          id: "inspiration",
+          type: "frame",
+          x: -440,
+          y: 345,
+          width: 300,
+          height: 150,
+          name: "Mood",
+        },
+        ...colors.map((_, index) => ({
+          id: `swatch-${index}`,
+          type: "ellipse" as const,
+          x: -415 + index * 88,
+          y: 383,
+          width: 74,
+          height: 74,
+          frameId: "inspiration",
+        })),
+      ],
+    });
+    await client.applyBoardOperations(checkout, {
+      idempotencyKey: "swatches",
+      baseRevision: inspiration.revision,
+      operations: colors.map((color, index) => ({
+        id: `swatch-${index}`,
+        type: "update" as const,
+        backgroundColor: color,
+        strokeColor: color,
+        fillStyle: "solid",
+      })),
+    });
+    let toScreen = await reopen(page, checkout);
+    const second = await context.newPage();
+    watch(second);
+    await second.goto(`${origin}/boards/${checkout}`);
+    await connected(second);
     const pageLoads: string[] = [];
-    page.on("framenavigated", (frame) => pageLoads.push(frame.url()));
-    const chatRequests: { path: string; type: string | undefined }[] = [];
+    for (const target of [page, second]) {
+      target.on("framenavigated", (frame) => pageLoads.push(frame.url()));
+    }
+    const posts: string[] = [];
     page.on("request", (request) => {
-      if (request.method() !== "POST") return;
-      const { pathname } = new URL(request.url());
-      chatRequests.push({ path: pathname, type: request.headers()["content-type"] });
+      if (request.method() === "POST") posts.push(new URL(request.url()).pathname);
     });
     const checkoutPath = `/api/boards/${checkout}`;
+    const magicPen = page.getByRole("button", { name: "Magic Pen" });
+    const hint = page.getByText("Choose where the AI should work");
 
-    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
-    await chat.getByText("Ask the agent to change this board.").waitFor();
-    assert.equal(await chat.getByLabel("Target").inputValue(), "triage");
-    await chat.getByText("1 selected element", { exact: true }).waitFor();
-    await chat.getByRole("radio", { name: /^Selection/ }).click();
-    const prompt = chat.getByLabel("Message to the agent");
-    const sendPrompt = chat.getByRole("button", { name: "Send", exact: true });
-    const messages = chat.getByRole("log", { name: "Messages" }).getByRole("listitem");
-    const firstPrompt = "Add a fraud check below Payment.";
-    const sentBefore = received.length;
-    const slowPrompt = await holdPost(page, `${checkoutPath}/feedback`);
-    await prompt.fill(firstPrompt);
-    await prompt.press("Control+Enter");
-    await slowPrompt.reached;
-    // The prompt is saved before the webhook is sent, and new text is a new draft.
-    await messages.getByText("Pending", { exact: true }).waitFor();
-    assert.equal(await prompt.inputValue(), "");
-    await prompt.fill("Label the arrows");
-    assert.equal(received.length, sentBefore);
-    slowPrompt.release();
-    await messages.getByText("Delivered", { exact: true }).waitFor();
-    await slowPrompt.stop();
-    assert.equal(await prompt.inputValue(), "Label the arrows", "new text survives the request");
-    await prompt.fill("");
-    assert.deepEqual(
-      chatRequests.map(({ path }) => path),
-      ["/api/assets", `${checkoutPath}/comments`, `${checkoutPath}/feedback`],
-    );
-    assert.equal(chatRequests.at(-1)?.type, "application/json");
+    const payment = await selectShape(page, checkout, "Payment", toScreen);
+    await magicPen.click();
+    await composer(page).getByText("Rectangle “Payment”").waitFor();
+    assert.equal(await magicPen.getAttribute("aria-pressed"), "true");
+    const prompt = page.getByLabel("Task for the AI");
+    assert.ok(await prompt.evaluate((el) => document.activeElement === el));
+    const composerBox = await composer(page).boundingBox();
+    const paymentEnd = toScreen(payment.x + payment.width, payment.y);
+    assert.ok(composerBox && Math.abs(composerBox.x - paymentEnd.x) < 40, "beside the selection");
+    // Capital letters in a prompt aren't shortcuts, and closing keeps the text.
+    await page.keyboard.type("Make it safer.");
+    assert.equal(await prompt.inputValue(), "Make it safer.");
+    await page.keyboard.press("Escape");
+    await composer(page).waitFor({ state: "hidden" });
+    await page.keyboard.press("Shift+M");
+    assert.equal(await prompt.inputValue(), "Make it safer.");
+    const firstTask = "Add a fraud check next to Payment.";
+    await prompt.fill(firstTask);
+    await prompt.press("Shift+Enter");
+    assert.equal(await prompt.inputValue(), `${firstTask}\n`);
+    const slowTask = await holdPost(page, `${checkoutPath}/comments`);
+    await prompt.press("Enter");
+    await composer(page).waitFor({ state: "hidden" });
+    assert.equal(await pinStatus(page, firstTask), "saving", "the pin appears at once");
+    await slowTask.reached;
 
-    const [chatRoot, ...noReplies] = await commentsOf(checkout);
-    assert.ok(chatRoot);
-    assert.equal(noReplies.length, 0);
-    assert.deepEqual(chatRoot.anchor, { type: "board" });
-    assert.equal(received.length, sentBefore + 1);
-    const webhook = received[sentBefore];
-    assert.equal(webhook?.type, "json");
-    const task = feedbackEnvelope.parse(JSON.parse(webhook.envelope));
-    assert.equal(task.boardRevision, (await snapshot(checkout)).revision);
-    assert.equal(task.note, `${firstPrompt}\n\nReply in comment thread ${chatRoot.threadId}.`);
-    assert.deepEqual(task.selectedIds, [paymentId]);
-    assert.deepEqual(
-      task.comments.map(({ threadId, comments }) => [threadId, comments.map(({ body }) => body)]),
-      [[chatRoot.threadId, [firstPrompt]]],
+    // Magic Pen on a point, while the first task is still being saved
+    await selectAt(page, toScreen(400, 500));
+    await page.keyboard.press("Shift+M");
+    await hint.waitFor();
+    await page.keyboard.press("Escape");
+    await hint.waitFor({ state: "hidden" });
+    await page.keyboard.press("Shift+M");
+    await hint.waitFor();
+    await page.keyboard.press("Shift+M");
+    await hint.waitFor({ state: "hidden" });
+    await page.keyboard.press("Shift+M");
+    await hint.waitFor();
+    await page.keyboard.press("r");
+    await hint.waitFor({ state: "hidden" });
+    await page.keyboard.press("v");
+    await page.keyboard.press("Shift+M");
+    const spot = toScreen(-80, 400);
+    await page.mouse.click(spot.x, spot.y);
+    await composer(page).getByText("This point").waitFor();
+    const pointTask = "Suggest three names for the receipt page.";
+    await page.keyboard.type(pointTask);
+    await page.keyboard.press("Enter");
+    await until(
+      async () => (await pinStatus(page, pointTask)) === "open",
+      "the second task was saved before the first",
     );
+    assert.equal(await pinStatus(page, firstTask), "saving");
+    slowTask.release();
+    await until(async () => (await pinStatus(page, firstTask)) === "open", "first task saved");
+    await slowTask.stop();
+    await until(() => received.length === 2, "both tasks were sent to the agent");
+    await page.getByRole("button", { name: "AI tasks, 2 pending" }).waitFor();
+    await second.getByRole("button", { name: "AI tasks, 2 pending" }).waitFor();
+
+    // Drawing on without a pause doesn't delay a task
+    await page.keyboard.press("Shift+M");
+    const quick = toScreen(300, 250);
+    await page.mouse.click(quick.x, quick.y);
+    const quickTask = "Save this while I draw.";
+    await page.keyboard.type(quickTask);
+    await page.keyboard.press("Enter");
+    const strokeStart = toScreen(300, 500);
+    await page.keyboard.press("p");
+    await page.mouse.move(strokeStart.x, strokeStart.y);
+    await page.mouse.down();
+    let moves = 0;
+    while ((await pinStatus(page, quickTask)) !== "open") {
+      assert.ok(++moves < 100, "the pin was saved during the stroke");
+      await page.mouse.move(strokeStart.x + moves, strokeStart.y + (moves % 2) * 20);
+      await Bun.sleep(20);
+    }
+    await page.mouse.move(strokeStart.x + moves + 60, strokeStart.y, { steps: 5 });
+    await page.mouse.up();
+    await connected(page);
+    await page.keyboard.press("Control+z");
+    await page.keyboard.press("v");
+    await until(() => received.length === 3, "the quick task was sent");
+    await pin(page, quickTask).click();
+    await card(page).getByRole("button", { name: "Delete", exact: true }).click();
+    await card(page).getByRole("button", { name: "Delete", exact: true }).click();
+    await pin(page, quickTask).waitFor({ state: "hidden" });
+    assert.equal(await card(page).count(), 0);
+    await connected(page);
+
+    // Clicking an element with the pen anchors the task to it
+    await page.keyboard.press("Shift+M");
+    const receiptShape = (await snapshot(checkout)).elements.find(({ text }) => text === "Receipt");
+    const onReceipt = toScreen((receiptShape?.x ?? 0) + 5, (receiptShape?.y ?? 0) + 5);
+    await page.mouse.move(onReceipt.x, onReceipt.y);
+    await page.locator(".placement-outline").waitFor();
+    await page.mouse.click(onReceipt.x, onReceipt.y);
+    await composer(page).getByText("Rectangle “Receipt”").waitFor();
+    const elementTask = "Use a calmer name.";
+    await page.keyboard.type(elementTask);
+    await page.keyboard.press("Enter");
+    await until(() => received.length === 4, "the last task was sent");
+
+    const tasks = await commentsOf(checkout);
+    const taskOf = (body: string) => {
+      const found = tasks.find((entry) => entry.body === body);
+      assert.ok(found, body);
+      return found;
+    };
+    const fraud = taskOf(firstTask);
+    const names = taskOf(pointTask);
+    const calmer = taskOf(elementTask);
+    for (const task of [fraud, names, calmer]) {
+      assert.deepEqual([task.kind, task.status, task.threadId], ["ai_task", "open", task.id]);
+      assert.ok(task.snapshotSha256);
+      const shot = Buffer.from(await client.downloadAsset(task.snapshotSha256));
+      assert.deepEqual([...shot.subarray(0, 4)], [137, 80, 78, 71]);
+    }
+    assert.equal(fraud.anchor.type === "element" && fraud.anchor.elementId, payment.id);
+    assert.equal(
+      calmer.anchor.type === "element" && calmer.anchor.elementId,
+      receiptShape?.containerId,
+    );
+    assert.ok(names.anchor.type === "point");
+    assert.ok(Math.abs(names.anchor.x + 80) < 1 && Math.abs(names.anchor.y - 400) < 1);
+    assert.deepEqual(
+      (await openTasks(checkout, await connectAgent())).map(({ id }) => id).sort(),
+      [fraud.id, names.id, calmer.id].sort(),
+      "agents without a webhook find the same tasks",
+    );
+
+    // The webhook describes the same task as the pin
+    const envelopes = received.map((body) => feedbackEnvelope.parse(JSON.parse(body)));
+    const envelopeOf = (body: string) => {
+      const found = envelopes.find(({ note }) => note.startsWith(`${body}\n\n`));
+      assert.ok(found, body);
+      return found;
+    };
+    const task = envelopeOf(firstTask);
+    assert.ok(task.note.includes(`Reply in comment thread ${fraud.threadId}.`));
+    assert.equal(task.pngSha256, fraud.snapshotSha256);
     assert.equal(task.screenshotScope, "selection");
-    assert.ok(task.pngSha256 && task.selectionBounds);
-    const shot = await context.request.get(`${origin}/api/assets/${task.pngSha256}`);
-    assert.equal(shot.headers()["content-type"], "image/png");
-    const png = await shot.body();
-    assert.equal(new Bun.CryptoHasher("sha256").update(png).digest("hex"), task.pngSha256);
+    assert.deepEqual(task.selectedIds, [payment.id]);
+    assert.ok(task.comments.some(({ threadId }) => threadId === fraud.id));
+    assert.ok(fraud.snapshotSha256 && task.selectionBounds);
+    const png = Buffer.from(await client.downloadAsset(fraud.snapshotSha256));
     const { pixelWidth, pixelHeight, padding, ...area } = task.selectionBounds;
     assert.deepEqual([pixelWidth, pixelHeight], [png.readUInt32BE(16), png.readUInt32BE(20)]);
     assert.ok(pixelWidth && pixelHeight);
@@ -940,413 +836,829 @@ try {
       Math.abs(pixelHeight - scale * (area.height + 2 * padding)) <= 2,
       "the screenshot shows the selection bounds plus padding",
     );
+    const pointEnvelope = envelopeOf(pointTask);
+    assert.deepEqual(
+      [pointEnvelope.screenshotScope, pointEnvelope.pngSha256, pointEnvelope.selectedIds],
+      ["board", names.snapshotSha256, []],
+    );
+    const html = await page.content();
+    assert.ok(!html.includes(secret) && !html.includes(receiver.url.host));
 
+    // An agent works over MCP, and the pin follows without a reload
     const agentTool = await connectAgent();
-    const replyThread = /Reply in comment thread (\S+)\.$/.exec(task.note)?.[1];
-    const agentReply = boardComment.parse(
-      await agentTool("add_comment", {
-        boardId: task.boardId,
-        threadId: replyThread,
-        author: "Drawing agent",
-        body: "Adding the fraud check…",
-      }),
+    const setStatus = (commentId: string, status: string) =>
+      agentTool("update_comment", { boardId: checkout, commentId, status });
+    await setStatus(fraud.id, "working");
+    for (const target of [page, second]) {
+      await until(
+        async () => (await pinStatus(target, firstTask)) === "working",
+        "the pin shows that an agent is working",
+      );
+    }
+    await pin(page, firstTask).click();
+    await card(page).getByText("Working").waitFor();
+    await card(page).getByText(firstTask).waitFor();
+    const thumbnail = card(page).getByRole("img", { name: "Screenshot for the AI" });
+    await until(
+      () => thumbnail.evaluate((el) => el instanceof HTMLImageElement && el.naturalWidth > 0),
+      "the snapshot is visible",
     );
-    assert.equal(agentReply.threadId, chatRoot.threadId);
-    const reply = messages.nth(1);
-    await reply.getByText("Adding the fraud check…").waitFor();
-    await reply.getByText("Drawing agent", { exact: true }).waitFor();
-    assert.equal(await reply.getAttribute("data-from"), "agent");
-    assert.equal(await messages.first().getAttribute("data-from"), "operator");
-    const agentFill = 0xffd8a8;
-    assert.equal(await painted(page, agentFill), false);
-    const drawn = agentBatchResult.parse(
-      await agentTool("apply_board_operations", {
-        boardId: task.boardId,
-        idempotencyKey: `${task.deliveryId}-fraud-check`,
-        baseRevision: task.boardRevision,
-        operations: [
-          {
-            id: "fraud-check",
-            type: "box",
-            x: area.x + area.width / 2 - 100,
-            y: area.y + area.height + 90,
-            width: 200,
-            height: 80,
-            text: "Fraud check",
-          },
-          {
-            id: "fraud-check-arrow",
-            type: "arrow",
-            x: area.x + area.width / 2,
-            y: area.y + area.height,
-            points: [
-              [0, 0],
-              [0, 90],
-            ],
-            startId: paymentId,
-            endId: "fraud-check",
-          },
-        ],
-      }),
-    );
-    assert.ok(drawn.accepted.includes("fraud-check"));
-    await agentTool("apply_board_operations", {
-      boardId: task.boardId,
-      idempotencyKey: `${task.deliveryId}-color`,
-      baseRevision: drawn.revision,
-      operations: [
-        {
-          id: "fraud-check",
-          type: "update",
-          backgroundColor: "#ffd8a8",
-          strokeColor: "#d9480f",
-        },
-      ],
-    });
-    await until(() => painted(page, agentFill), "agent box painted live");
-    await agentTool("update_comment", {
-      boardId: task.boardId,
-      commentId: agentReply.id,
-      body: "Done. I added a Fraud check box below Payment and connected it with an arrow.",
-    });
-    await reply.getByText("Done. I added a Fraud check box").waitFor();
-    await reply.getByText("Adding the fraud check…").waitFor({ state: "hidden" });
-    assert.deepEqual(pageLoads, [], "the agent's work appeared without a reload");
-    await connected(page);
-    await screenshot(page, "01-desktop-ai-chat");
-
-    // A failed webhook stays visible and can be retried without a new prompt
-    receiverStatus = 503;
-    await chat.getByRole("radio", { name: /^None/ }).click();
-    await prompt.fill("Name the owner of each step.");
-    await sendPrompt.click();
-    const failedPrompt = messages.nth(2);
-    await failedPrompt.getByText("Failed", { exact: true }).waitFor();
-    await failedPrompt.getByText("Feedback target returned HTTP 503").waitFor();
-    assert.equal((await deliveriesOf(checkout))[0]?.status, "failed");
-    await screenshot(page, "extra-chat-failed");
-    receiverStatus = 200;
-    await failedPrompt.getByRole("button", { name: "Retry" }).click();
-    await failedPrompt.getByText("Delivered", { exact: true }).waitFor();
-    await failedPrompt.getByText("2 attempts").waitFor();
-    await failedPrompt.getByRole("button", { name: "Retry" }).waitFor({ state: "hidden" });
-    assert.equal(received.length, sentBefore + 3);
-    assert.equal(
-      received[sentBefore + 1]?.envelope,
-      received[sentBefore + 2]?.envelope,
-      "retry sends the same message",
-    );
-    const second = feedbackEnvelope.parse(JSON.parse(received[sentBefore + 2]?.envelope ?? ""));
-    assert.equal(second.pngSha256, null);
-    assert.deepEqual(
-      second.comments.map(({ threadId, comments }) => [threadId, comments.length]),
-      [[chatRoot.threadId, 3]],
-    );
-    assert.deepEqual(
-      (await deliveriesOf(checkout)).map(({ status, attempts }) => [status, attempts]),
-      [
-        ["delivered", 2],
-        ["delivered", 1],
-      ],
-    );
-    // An agent that doesn't name itself still doesn't look like the operator.
+    const pinBox = await pin(page, firstTask).boundingBox();
+    const cardBox = await card(page).boundingBox();
+    assert.ok(pinBox && cardBox && cardBox.width <= 320 && cardBox.height < 500);
+    assert.ok(Math.abs(cardBox.x - (pinBox.x + pinBox.width)) < 30, "the card is beside its pin");
+    const discard = card(page).getByRole("button", { name: "Discard AI result" });
+    assert.equal(await discard.count(), 0, "nothing to discard yet");
     await agentTool("add_comment", {
       boardId: checkout,
-      threadId: chatRoot.threadId,
-      body: "Who owns the fraud check?",
+      threadId: fraud.threadId,
+      author: "Drawing agent",
+      body: "I added a Fraud check next to Payment and connected them.",
     });
-    await messages.nth(3).getByText("Agent", { exact: true }).waitFor();
-    assert.equal(await messages.nth(3).getAttribute("data-from"), "agent");
+    await card(page).getByText("Drawing agent", { exact: true }).waitFor();
+    await card(page).getByText("I added a Fraud check next to Payment").waitFor();
 
-    // Nothing is sent while an edit can't be saved, and the draft stays
-    await paste(page, "data:image/png;base64,AAAA");
-    await rejectedEdit.waitFor();
-    await prompt.fill("Move Receipt to the right.");
-    await sendPrompt.click();
-    await chat.getByRole("alert").getByText("Some edits aren't saved yet.").waitFor();
-    assert.equal(await prompt.inputValue(), "Move Receipt to the right.");
-    assert.equal((await commentsOf(checkout)).length, 4);
-    await page.locator(".excalidraw").focus();
-    await page.keyboard.press("Control+z");
-    await connected(page);
-
-    // A saved prompt that was never delivered can be sent again without a duplicate
-    let reject = { status: 409, json: { error: "Board revision has changed" } };
-    await page.route(`**${checkoutPath}/feedback`, (route) =>
-      route.request().method() === "POST" ? route.fulfill(reject) : route.continue(),
+    const agentFill = 0xffd8a8;
+    const drawResult = async (id: string, resultOrigin: string) => {
+      const drawn = agentBatchResult.parse(
+        await agentTool("apply_board_operations", {
+          boardId: checkout,
+          idempotencyKey: `draw-${id}`,
+          baseRevision: (await snapshot(checkout)).revision,
+          operations: [
+            {
+              id,
+              type: "box",
+              x: payment.x - 320,
+              y: payment.y - 6,
+              width: 180,
+              height: payment.height + 12,
+              text: "Fraud check",
+              origin: resultOrigin,
+            },
+            {
+              id: `${id}-arrow`,
+              type: "arrow",
+              x: payment.x - 4,
+              y: payment.y + payment.height / 2,
+              points: [
+                [0, 0],
+                [-132, 0],
+              ],
+              startId: payment.id,
+              endId: id,
+              origin: resultOrigin,
+            },
+          ],
+        }),
+      );
+      assert.ok(drawn.accepted.includes(id));
+      await agentTool("apply_board_operations", {
+        boardId: checkout,
+        idempotencyKey: `color-${id}`,
+        baseRevision: drawn.revision,
+        operations: [{ id, type: "update", backgroundColor: "#ffd8a8", strokeColor: "#d9480f" }],
+      });
+      await until(() => painted(page, agentFill), "agent box painted live");
+    };
+    const withOrigin = async (value: string) =>
+      (await snapshot(checkout)).elements.filter((el) => originOf(el) === value).length;
+    assert.equal(await painted(page, agentFill), false);
+    await drawResult("fraud-check", fraud.id);
+    await setStatus(fraud.id, "done");
+    for (const target of [page, second]) {
+      await until(
+        async () => (await pinStatus(target, firstTask)) === "done",
+        "the pin shows that the work is done",
+      );
+    }
+    await card(page).getByText("Done", { exact: true }).waitFor();
+    await discard.waitFor();
+    await setStatus(names.id, "working");
+    await setStatus(calmer.id, "failed");
+    await until(
+      async () => (await pinStatus(page, elementTask)) === "failed",
+      "the pin shows that the agent failed",
     );
-    await sendPrompt.click();
-    const unsentPrompt = messages.nth(4);
-    await unsentPrompt.getByText("Not sent", { exact: true }).waitFor();
-    await unsentPrompt.getByText("The board changed while").waitFor();
-    assert.equal(await prompt.inputValue(), "", "the prompt moved from the draft to the chat");
-    const sendAgain = unsentPrompt.getByRole("button", { name: "Send again" });
-    reject = { status: 502, json: { error: "Bad gateway" } };
-    await sendAgain.click();
-    await unsentPrompt.getByText("Not confirmed", { exact: true }).waitFor();
-    await unsentPrompt.getByText("The agent may already have this prompt.").waitFor();
-    await page.unroute(`**${checkoutPath}/feedback`);
-    assert.equal(received.length, sentBefore + 3);
-    await sendAgain.click();
-    await unsentPrompt.getByText("Delivered", { exact: true }).waitFor();
-    assert.equal(received.length, sentBefore + 4);
-    assert.equal((await commentsOf(checkout)).length, 5, "the prompt was saved once");
+    assert.deepEqual(pageLoads, [], "the agent's work appeared without a reload");
+    await connected(page);
+    await screenshot(page, "02-desktop-magic-pen");
 
-    // A lost response and a reload never send the same prompt twice
-    assert.deepEqual(pageLoads, [], "the page was never reloaded before");
-    const promptKeys: (string | undefined)[] = [];
+    // One click removes the agent's work in every tab. A conflict reloads the board first
+    let conflicts = 1;
+    await page.route(`**${checkoutPath}/origins/**`, (route) =>
+      conflicts-- > 0
+        ? route.fulfill({ status: 409, json: { error: "Board revision changed" } })
+        : route.continue(),
+    );
+    assert.ok((await withOrigin(fraud.id)) >= 2);
+    const before = (await snapshot(checkout)).elements.length;
+    const removed = await withOrigin(fraud.id);
+    await discard.click();
+    await discard.waitFor({ state: "hidden" });
+    assert.equal(conflicts, -1, "the discard was sent again after the conflict");
+    await page.unroute(`**${checkoutPath}/origins/**`);
+    assert.equal(await withOrigin(fraud.id), 0);
+    assert.equal((await snapshot(checkout)).elements.length, before - removed);
+    for (const target of [page, second]) {
+      await until(async () => !(await painted(target, agentFill)), "the result is gone live");
+    }
+    // Agents can also tag their work with the webhook that started it.
+    await drawResult("fraud-again", task.deliveryId);
+    await discard.waitFor();
+    await discard.click();
+    await discard.waitFor({ state: "hidden" });
+    assert.equal(await withOrigin(task.deliveryId), 0);
+    await until(async () => !(await painted(page, agentFill)), "the second result is gone");
+
+    // A follow-up puts a finished task back into the queue
+    const sentBefore = received.length;
+    const writes: { method: string; body: Record<string, unknown> }[] = [];
+    const commentWrites = (url: URL) => url.pathname.startsWith(`${checkoutPath}/comments`);
+    await page.route(commentWrites, async (route) => {
+      const method = route.request().method();
+      if (method === "GET") return route.continue();
+      writes.push({ method, body: route.request().postDataJSON() });
+      if (writes.length > 1) return route.continue();
+      // The server saves the follow-up, but its response never arrives.
+      assert.equal((await route.fetch()).status(), 201);
+      await route.fulfill({ status: 502, json: { error: "Bad gateway" } });
+    });
+    await card(page).getByLabel("Follow-up").fill("Put it above Payment instead.");
+    await page.keyboard.press("Enter");
+    await card(page).getByText("Bad gateway").waitFor();
+    await card(page).getByText("Queued").waitFor();
+    assert.equal(received.length, sentBefore);
+    await card(page).getByLabel("Follow-up").press("Enter");
+    await card(page).getByText("Bad gateway").waitFor({ state: "hidden" });
+    await card(page).getByText("You", { exact: true }).waitFor();
+    await until(() => received.length === sentBefore + 1, "the follow-up was sent");
+    const followUp = (await commentsOf(checkout)).find(
+      ({ body }) => body === "Put it above Payment instead.",
+    );
+    await page.unroute(commentWrites);
+    assert.deepEqual(
+      writes.map(({ method, body }) => [method, body.parentId]),
+      [
+        ["POST", fraud.id],
+        ["POST", fraud.id],
+      ],
+      "one request adds the follow-up and reopens the task",
+    );
+    assert.equal(writes[0]?.body.reopen, true);
+    assert.ok(writes[0]?.body.idempotencyKey);
+    assert.equal(writes[0]?.body.idempotencyKey, writes[1]?.body.idempotencyKey);
+    assert.equal(
+      (await commentsOf(checkout)).filter(({ body }) => body === followUp?.body).length,
+      1,
+      "trying again doesn't repeat the follow-up",
+    );
+    assert.deepEqual(
+      [followUp?.threadId, followUp?.kind, followUp?.status],
+      [fraud.id, "note", "open"],
+    );
+    assert.ok(followUp?.snapshotSha256, "a follow-up shows the current board");
+    assert.ok((await openTasks(checkout, agentTool)).some(({ id }) => id === fraud.id));
+    await card(page).getByRole("button", { name: "Mark done" }).click();
+    await card(page).getByText("Done", { exact: true }).waitFor();
+    await card(page).getByRole("button", { name: "Reopen" }).click();
+    await card(page).getByText("Queued").waitFor();
+    await page.keyboard.press("Escape");
+    await card(page).waitFor({ state: "hidden" });
+
+    // A failed webhook is visible on the pin, and the task stays in the queue
+    async function askBoard(body: string) {
+      await queueButton(page).click();
+      await page.getByLabel("Ask about the whole board").fill(body);
+      await page.keyboard.press("Enter");
+      await page.getByLabel("Ask about the whole board").waitFor({ state: "hidden" });
+      return until(
+        async () => (await commentsOf(checkout)).find((entry) => entry.body === body),
+        `saved: ${body}`,
+      );
+    }
+    async function openTask(body: string) {
+      await queueButton(page).click();
+      await page.locator(".task").filter({ hasText: body }).click();
+      await card(page).getByText(body).waitFor();
+    }
+    receiverStatus = 503;
+    const titles = await askBoard("Suggest a title for this board.");
+    assert.deepEqual([titles.anchor.type, titles.kind], ["board", "ai_task"]);
+    await until(
+      async () => (await deliveriesOf(checkout))[0]?.status === "failed",
+      "the webhook failed",
+    );
+    await openTask("Suggest a title for this board.");
+    await card(page).getByText("Feedback target returned HTTP 503").waitFor();
+    assert.equal((await commentsOf(checkout)).find(({ id }) => id === titles.id)?.status, "open");
+    receiverStatus = 200;
+    const failedCount = received.length;
+    await card(page).getByRole("button", { name: "Retry" }).click();
+    await until(async () => {
+      const [latest] = await deliveriesOf(checkout);
+      return latest?.status === "delivered" && latest.attempts === 2;
+    }, "the retry was delivered");
+    await card(page).locator(".delivery").waitFor({ state: "hidden" });
+    assert.equal(received.length, failedCount + 1);
+    assert.equal(received.at(-1), received.at(-2), "a retry sends the same message");
+    await page.keyboard.press("Escape");
+
+    // A lost response never sends a task twice, not even after a reload
+    const keys: (string | undefined)[] = [];
     let lost = false;
     await page.route(`**${checkoutPath}/feedback`, async (route) => {
       if (route.request().method() !== "POST") return route.continue();
-      promptKeys.push(sendFeedback.parse(route.request().postDataJSON()).idempotencyKey);
+      keys.push(sendFeedback.parse(route.request().postDataJSON()).idempotencyKey);
       if (lost) return route.continue();
       lost = true;
       // The server handles the request, but its response never arrives.
       assert.equal((await route.fetch()).status(), 200);
       await route.fulfill({ status: 502, json: { error: "Bad gateway" } });
     });
-    await chat.getByRole("radio", { name: /^Board/ }).click();
-    await prompt.fill("Add a refund step.");
-    await sendPrompt.click();
-    const lostPrompt = messages.nth(5);
-    await lostPrompt.getByText("Not confirmed", { exact: true }).waitFor();
-    assert.equal(received.length, sentBefore + 5, "the webhook was delivered");
-    const refund = feedbackEnvelope.parse(JSON.parse(received.at(-1)?.envelope ?? ""));
-    assert.equal(refund.screenshotScope, "board");
-    assert.ok(refund.pngSha256);
-    assert.equal(refund.selectionBounds?.pixelWidth, undefined);
-    const lostComment = (await commentsOf(checkout)).at(-1);
-    assert.equal(lostComment?.body, "Add a refund step.");
-    const savedDeliveries = await deliveriesOf(checkout);
-    assert.equal(savedDeliveries[0]?.deliveryId, refund.deliveryId);
-
-    await page.reload();
-    await connected(page);
-    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
-    await lostPrompt.getByText("Not confirmed", { exact: true }).waitFor();
-    await lostPrompt.getByText("The agent may already have this prompt.").waitFor();
-    await screenshot(page, "extra-chat-not-confirmed");
-    await lostPrompt.getByRole("button", { name: "Send again" }).click();
-    await lostPrompt.getByText("Delivered", { exact: true }).waitFor();
-    await page.unroute(`**${checkoutPath}/feedback`);
-    assert.deepEqual(promptKeys, [`chat-${lostComment.id}`, `chat-${lostComment.id}`]);
-    assert.equal(received.length, sentBefore + 5, "the webhook was not sent again");
-    assert.deepEqual(await deliveriesOf(checkout), savedDeliveries);
-    const storedLink = await page.evaluate(
-      (id) => JSON.parse(localStorage.getItem("whiteboard:agent-deliveries") ?? "{}")[id],
-      lostComment.id,
-    );
-    assert.equal(storedLink, refund.deliveryId, "the prompt shows the first delivery");
-
-    // A page that closes while it waits for the response also keeps the prompt
-    const closedRequest = Promise.withResolvers<void>();
-    await page.route(`**${checkoutPath}/feedback`, async (route) => {
-      if (route.request().method() !== "POST") return route.continue();
-      await route.fetch();
-      closedRequest.resolve();
-    });
-    await prompt.fill("Add a refund label.");
-    await sendPrompt.click();
-    await closedRequest.promise;
-    assert.equal(received.length, sentBefore + 6);
-    await page.reload();
-    await page.unroute(`**${checkoutPath}/feedback`);
-    await connected(page);
-    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
-    const closedPrompt = messages.nth(6);
-    await closedPrompt.getByText("Not confirmed", { exact: true }).waitFor();
-    await closedPrompt.getByRole("button", { name: "Send again" }).click();
-    await closedPrompt.getByText("Delivered", { exact: true }).waitFor();
-    assert.equal(received.length, sentBefore + 6, "the webhook was not sent again");
-    await page.reload();
-    await connected(page);
-    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
-    await closedPrompt.getByText("Delivered", { exact: true }).waitFor();
-    assert.equal(await messages.getByRole("button", { name: "Send again" }).count(), 0);
+    const refund = await askBoard("Add a refund step.");
+    await until(() => lost, "the response was lost");
+    const sentOnce = received.length;
     pageLoads.length = 0;
+    toScreen = await reopen(page, checkout);
+    await openTask("Add a refund step.");
+    await card(page).getByText("Delivery not confirmed.").waitFor();
+    await card(page).getByRole("button", { name: "Retry" }).click();
+    await until(() => keys.length === 2, "the task was sent again");
+    await page.locator("button.pin[data-retry]").waitFor({ state: "hidden" });
+    await page.waitForTimeout(300);
+    assert.equal(await card(page).locator(".delivery").count(), 0);
+    await page.unroute(`**${checkoutPath}/feedback`);
+    assert.deepEqual(keys, [`task-${refund.id}`, `task-${refund.id}`]);
+    assert.equal(received.length, sentOnce, "the webhook was not sent again");
+    await page.keyboard.press("Escape");
 
-    // New chats are separate threads, and Comments shows each one as an agent chat
-    await chat.getByRole("button", { name: "New chat" }).click();
-    await chat.getByText("Ask the agent to change this board.").waitFor();
-    await prompt.fill("Suggest a title for this board.");
-    await sendPrompt.click();
-    await messages.getByText("Delivered", { exact: true }).waitFor();
-    assert.equal(await messages.count(), 1);
-    const newRoot = (await commentsOf(checkout)).at(-1);
-    assert.ok(newRoot && newRoot.threadId === newRoot.id && newRoot.id !== chatRoot.threadId);
-    const picker = chat.getByLabel("Chat", { exact: true });
-    assert.equal(await picker.inputValue(), newRoot.threadId);
-    assert.equal(received.length, sentBefore + 7);
+    // A task that can't be saved keeps its text until it can
+    await page.route(`**${checkoutPath}/comments`, (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ status: 502, json: { error: "Bad gateway" } })
+        : route.continue(),
+    );
+    await selectShape(page, checkout, "Cart", toScreen);
+    await page.keyboard.press("Shift+M");
+    await page.keyboard.type("Show the number of items.");
+    await page.keyboard.press("Enter");
+    const cartTask = "Show the number of items.";
+    await until(async () => (await pinStatus(page, cartTask)) === "failed", "not saved");
+    // The draft also survives a board switch.
+    await switchTo(page, "Moodboard");
+    assert.equal(await pins(page).count(), 0);
+    await switchTo(page, "Checkout flow");
+    await pin(page, cartTask).click();
+    await card(page).getByText("Not saved").waitFor();
+    await card(page).getByText("Bad gateway").waitFor();
+    await page.unroute(`**${checkoutPath}/comments`);
+    await card(page).getByRole("button", { name: "Try again" }).click();
+    await until(async () => (await pinStatus(page, cartTask)) === "open", "saved later");
+    assert.equal(
+      (await commentsOf(checkout)).filter(({ body }) => body === cartTask).length,
+      1,
+      "the task was saved once",
+    );
 
-    await page.getByRole("button", { name: "Comments, 2 open" }).click();
-    const chatThread = comments(page).getByRole("listitem", { name: "Comment 1", exact: true });
-    await chatThread.getByText("Agent chat", { exact: true }).waitFor();
-    await chatThread.getByRole("button", { name: "Reply" }).click();
-    await chatThread.getByLabel("Reply to comment 1").fill("The payments team owns it.");
-    await chatThread.getByRole("button", { name: "Reply" }).click();
-    await chatThread.getByText("The payments team owns it.").waitFor();
-    const ownerReply = (await commentsOf(checkout)).at(-1);
-    assert.equal(ownerReply?.body, "The payments team owns it.");
-    assert.equal(ownerReply.author, "Operator (comment)", "a reply is not a prompt");
-    assert.equal(received.length, sentBefore + 7, "a reply is not sent");
-    await chatThread.getByRole("button", { name: "Resolve" }).click();
-    await page.getByRole("button", { name: "Comments, 1 open" }).waitFor();
-    assert.deepEqual(pageLoads, [], "the page was never reloaded");
+    // A pin outlives its element and stays where the element was
+    toScreen = await reopen(page, checkout);
+    await selectShape(page, checkout, "Cart", toScreen);
+    const anchored = await pin(page, cartTask).boundingBox();
+    await page.keyboard.press("Delete");
+    await page.locator(".pin[data-orphaned]").waitFor();
+    await second.locator(".pin[data-orphaned]").waitFor();
+    const orphaned = await pin(page, cartTask).boundingBox();
+    assert.ok(anchored && orphaned && Math.abs(anchored.y - orphaned.y) < 2);
+    await pin(page, cartTask).click();
+    await card(page).getByText("Element deleted").waitFor();
+    await page.locator(".excalidraw").focus();
+    await page.keyboard.press("Control+z");
+    await page.locator(".pin[data-orphaned]").waitFor({ state: "hidden" });
+    await card(page).getByRole("button", { name: "Delete", exact: true }).click();
+    await card(page).getByText("Delete this task?").waitFor();
+    await card(page).getByRole("button", { name: "Delete", exact: true }).click();
+    await card(page).waitFor({ state: "hidden" });
+    assert.ok(!(await commentsOf(checkout)).some(({ body }) => body === cartTask));
+    await until(async () => (await pin(second, cartTask).count()) === 0, "deleted everywhere");
 
-    // A reload keeps the chats and their delivery states
+    // The queue finds each pin, and finished ones can be hidden
+    await setStatus(names.id, "done");
+    await until(async () => (await pinStatus(page, pointTask)) === "done", "names are done");
+    await page.mouse.move(700, 450);
+    await page.mouse.wheel(0, 3000);
+    await queueButton(page).click();
+    const queued = await page.locator(".task .task-body").allTextContents();
+    assert.ok(queued.indexOf(firstTask) < queued.indexOf("Add a refund step."), "oldest first");
+    assert.equal(queued.at(-1), pointTask, "finished tasks come last");
+    await page.locator(".task").filter({ hasText: pointTask }).click();
+    const focused = await pin(page, pointTask).boundingBox();
+    assert.ok(focused && Math.abs(focused.x - 720) < 40 && Math.abs(focused.y - 450) < 60);
+    assert.equal(await pin(page, pointTask).getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Escape");
+    await queueButton(page).click();
+    await page.getByLabel("Hide done pins").check();
+    await pin(page, pointTask).waitFor({ state: "hidden" });
+    assert.ok(await pin(page, elementTask).isVisible());
     await page.reload();
     await connected(page);
-    await page.getByRole("button", { name: "Agent chat", exact: true }).click();
-    await picker.selectOption(chatRoot.threadId);
-    await messages.nth(2).getByText("2 attempts").waitFor();
-    const ownerMessage = messages.nth(7);
-    await ownerMessage.getByText("The payments team owns it.").waitFor();
-    assert.equal(await ownerMessage.getAttribute("data-from"), "operator");
-    assert.equal(await ownerMessage.locator(".delivery").count(), 0);
-    // A new prompt reopens a resolved chat, so agents that list open threads find it.
-    await chat.getByRole("radio", { name: /^None/ }).click();
-    await prompt.fill("Thanks. Add the owner to the box.");
-    await sendPrompt.click();
-    await messages.nth(8).getByText("Delivered", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "Comments, 2 open" }).waitFor();
-    const reopened = feedbackEnvelope
-      .parse(JSON.parse(received.at(-1)?.envelope ?? ""))
-      .comments.find(({ threadId }) => threadId === chatRoot.threadId);
-    assert.equal(reopened?.resolved, false);
-    assert.equal(reopened.comments.length, 9);
-    await page.getByRole("button", { name: "Close agent chat" }).click();
+    await pin(page, firstTask).waitFor();
+    assert.equal(await pin(page, pointTask).count(), 0, "a reload keeps finished pins hidden");
+    await queueButton(page).click();
+    await page.getByLabel("Hide done pins").uncheck();
+    await pin(page, pointTask).waitFor();
+    await page.keyboard.press("Escape");
 
-    const mobileChat = await context.newPage();
-    watch(mobileChat);
-    await mobileChat.setViewportSize({ width: 390, height: 844 });
-    await mobileChat.goto(`${origin}/boards/${checkout}`);
-    await connected(mobileChat);
-    await mobileChat.getByRole("button", { name: "Agent chat", exact: true }).click();
-    const mobilePanel = mobileChat.getByRole("complementary", { name: "Agent chat" });
-    await mobilePanel.getByLabel("Chat", { exact: true }).selectOption(chatRoot.threadId);
-    const lastMessage = mobilePanel.getByText("Thanks. Add the owner to the box.");
-    await lastMessage.waitFor();
-    // Delivery states load after the messages and make them taller.
-    await mobilePanel.getByText("2 attempts").waitFor();
-    await mobileChat.waitForTimeout(300);
-    const mobileMessages = mobilePanel.locator(".chat-scroll");
-    const chatAtEnd = () =>
-      mobileMessages.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2);
-    assert.ok(await chatAtEnd(), "the chat opens at its latest message");
-    assert.ok(
-      await mobileChat.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-      "no horizontal overflow",
-    );
-    const sendBox = await mobilePanel
-      .getByRole("button", { name: "Send", exact: true })
-      .boundingBox();
-    assert.ok(sendBox && sendBox.y + sendBox.height <= 844, "Send is on screen");
-    await screenshot(mobileChat, "02-mobile-ai-chat");
-
-    // New messages don't move a reader who scrolled up, and reopening shows the latest one
-    const scrollTop = () => mobileMessages.evaluate((el) => el.scrollTop);
-    await mobileMessages.hover();
-    await mobileChat.mouse.wheel(0, -5000);
-    await until(async () => (await scrollTop()) === 0, "scrolled to the first message");
-    await agentTool("add_comment", {
-      boardId: checkout,
-      threadId: chatRoot.threadId,
-      author: "Drawing agent",
-      body: "The box now names its owner.",
+    // Notes from earlier versions and from agents stay readable
+    await client.addComment(checkout, {
+      anchor: { type: "point", x: 300, y: 60 },
+      author: "Reviewer",
+      body: "Is the receipt in scope?",
     });
-    await mobilePanel.getByText("The box now names its owner.").waitFor();
-    await mobileChat.waitForTimeout(300);
-    assert.equal(await scrollTop(), 0);
-    await mobilePanel.getByRole("button", { name: "Close agent chat" }).click();
-    await mobileChat.getByRole("button", { name: "Agent chat", exact: true }).click();
-    await until(chatAtEnd, "the chat reopens at its latest message");
+    await pin(page, "Note: Is the receipt in scope?").click();
+    await card(page).getByRole("button", { name: "Resolve" }).click();
+    await card(page).getByText("Resolved").waitFor();
+    await page.keyboard.press("Escape");
 
-    for (const viewport of [
-      { width: 844, height: 390 },
-      { width: 900, height: 700 },
-    ]) {
-      await mobileChat.setViewportSize(viewport);
-      const send = mobilePanel.getByRole("button", { name: "Send", exact: true });
-      await send.scrollIntoViewIfNeeded();
-      for (const target of [
-        send,
-        mobileChat.getByRole("button", { name: "Send to agent" }).first(),
-      ]) {
-        const box = await target.boundingBox();
+    // A frame becomes a reference for agents
+    const references = async () =>
+      boardSummary.parse(await get(`${checkoutPath}/summary`)).referenceFrames;
+    assert.deepEqual(await references(), []);
+    toScreen = await reopen(page, checkout);
+    await selectAt(page, toScreen(-440, 480));
+    await page.getByRole("button", { name: "Use as reference" }).click();
+    await until(async () => (await references())[0]?.role === "style", "style reference saved");
+    const badge = (target: Page) => target.locator(".reference-badge");
+    await badge(page).getByText("Style reference").waitFor();
+    await badge(second).getByText("Style reference").waitFor();
+    await page.getByLabel("Label", { exact: true }).fill("Warm and calm");
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await badge(page).getByText("Warm and calm").waitFor();
+    const [reference] = await until(async () => {
+      const found = await references();
+      return found[0]?.label ? found : undefined;
+    }, "label saved");
+    assert.deepEqual(
+      [reference?.id, reference?.role, reference?.label],
+      ["inspiration", "style", "Warm and calm"],
+    );
+    await page.getByRole("button", { name: "Style reference" }).click();
+    await page.getByRole("radio", { name: "Palette" }).check({ force: true });
+    await until(async () => (await references())[0]?.role === "palette", "role changed");
+    assert.equal((await references())[0]?.label, "Warm and calm", "the label stays");
+    // A click on a role leaves the label first. Both happen before the next frame here.
+    await page.getByLabel("Label", { exact: true }).fill("Grid and spacing");
+    await page.getByRole("radio", { name: "Layout" }).evaluate((radio: HTMLInputElement) => {
+      (document.activeElement as HTMLElement).blur();
+      radio.click();
+    });
+    await until(async () => (await references())[0]?.role === "layout", "role changed again");
+    assert.equal((await references())[0]?.label, "Grid and spacing", "both changes are saved");
+    await page.getByRole("button", { name: "Remove", exact: true }).click();
+    await until(async () => (await references()).length === 0, "reference removed");
+    await badge(second).waitFor({ state: "hidden" });
+    await page.locator(".excalidraw").focus();
+    await page.keyboard.press("Control+z");
+    await until(async () => (await references()).length === 1, "undo restores the reference");
+    await connected(page);
+    await second.close();
+
+    // Personal library: empty at first, then shared through the server
+    const libraryItems = async () => libraryListResponse.parse(await get("/api/library")).items;
+    const photo = await page.evaluate(async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 480;
+      canvas.height = 320;
+      const paint = canvas.getContext("2d");
+      if (!paint) throw new Error("Missing 2D context");
+      const shapes: [string, () => void][] = [
+        ["#f8e3c4", () => paint.rect(0, 0, 480, 320)],
+        ["#e8744f", () => paint.arc(340, 120, 56, 0, 7)],
+        ["#3d7068", () => paint.ellipse(130, 330, 260, 130, 0, 0, 7)],
+        ["#234e52", () => paint.ellipse(400, 350, 240, 110, 0, 0, 7)],
+      ];
+      for (const [color, path] of shapes) {
+        paint.fillStyle = color;
+        paint.beginPath();
+        path();
+        paint.fill();
+      }
+      return canvas.toDataURL().split(",")[1] ?? "";
+    });
+    const { sha256: photoId } = await client.uploadAsset(Buffer.from(photo, "base64"));
+    const kit = await createBoard(page, "Interface kit", "Studio");
+    const style = (id: string, backgroundColor: string, strokeColor: string) =>
+      ({ id, type: "update", backgroundColor, strokeColor, fillStyle: "solid" }) as const;
+    const kitBase = await client.applyBoardOperations(kit, {
+      idempotencyKey: "kit",
+      baseRevision: 0,
+      operations: [
+        { id: "cta", type: "box", x: 0, y: 0, width: 180, height: 60, text: "Get started" },
+        { id: "photo", type: "image", x: 300, y: 0, width: 240, height: 160, fileId: photoId },
+        { id: "start", type: "ellipse", x: 0, y: 260, width: 120, height: 80, text: "Start" },
+        { id: "check", type: "diamond", x: 220, y: 240, width: 160, height: 120, text: "Valid?" },
+        {
+          id: "next",
+          type: "arrow",
+          x: 124,
+          y: 300,
+          points: [
+            [0, 0],
+            [92, 0],
+          ],
+          startId: "start",
+          endId: "check",
+        },
+        { id: "panel", type: "frame", x: 620, y: 0, width: 220, height: 360, name: "Card" },
+        { id: "head", type: "box", x: 640, y: 20, width: 180, height: 120, frameId: "panel" },
+        {
+          id: "buy",
+          type: "box",
+          x: 640,
+          y: 290,
+          width: 180,
+          height: 50,
+          text: "Buy",
+          frameId: "panel",
+        },
+      ],
+    });
+    await client.applyBoardOperations(kit, {
+      idempotencyKey: "kit-colors",
+      baseRevision: kitBase.revision,
+      operations: [
+        style("cta", "#a5d8ff", "#1971c2"),
+        style("start", "#b2f2bb", "#2f9e44"),
+        style("check", "#ffec99", "#f08c00"),
+        style("head", "#ffd8a8", "#e8590c"),
+        style("buy", "#d0bfff", "#6741d9"),
+      ],
+    });
+    toScreen = await reopen(page, kit);
+    const libraryButton = page.getByRole("button", { name: "Library", exact: true });
+    await libraryButton.click();
+    await library(page).getByText("Nothing saved yet").waitFor();
+    assert.deepEqual(await libraryItems(), [], "no prepared items");
+    const saveSelection = library(page).getByRole("button", { name: "Save selection" });
+    assert.ok(await saveSelection.isDisabled());
+    async function saveItem(name: string, category: string, ...points: [number, number][]) {
+      await page.locator(".excalidraw").focus();
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("v");
+      for (const [index, [x, y]] of points.entries()) {
+        const point = toScreen(x, y);
+        if (index) await page.keyboard.down("Shift");
+        await page.mouse.click(point.x, point.y);
+        await page.keyboard.up("Shift");
+      }
+      await saveSelection.click();
+      const form = library(page);
+      await form.getByLabel("Name", { exact: true }).fill(name);
+      await form.getByLabel("Category", { exact: true }).fill(category);
+      await form.getByRole("button", { name: "Save", exact: true }).click();
+      await insertButton(name).waitFor();
+    }
+    const insertButton = (name: string) =>
+      library(page).getByRole("button", { name: `Insert ${name}` });
+    const kitBefore = (await snapshot(kit)).elements;
+    await saveItem("Decision", "Flows", [10, 300], [300, 260], [170, 300]);
+    await saveItem("Product card", "Interface", [620, 200]);
+    await saveItem("Button with photo", "Interface", [10, 10], [420, 80]);
+    await saveItem("Main button", "Interface", [10, 10]);
+    assert.deepEqual((await snapshot(kit)).elements, kitBefore, "saving changes nothing");
+    const items = await libraryItems();
+    const itemOf = (name: string) => {
+      const found = items.find((entry) => entry.name === name);
+      assert.ok(found, name);
+      return found;
+    };
+    const types = (name: string) =>
+      itemOf(name)
+        .elements.map(({ type }) => type)
+        .sort();
+    assert.deepEqual(types("Main button"), ["rectangle", "text"]);
+    assert.deepEqual(types("Button with photo"), ["image", "rectangle", "text"]);
+    assert.deepEqual(types("Decision"), ["arrow", "diamond", "ellipse", "text", "text"]);
+    assert.equal(types("Product card").length, 4, "a frame keeps its contents");
+    for (const { elements } of items) {
+      assert.equal(Math.round(Math.min(...elements.map(({ x = 0 }) => x))), 0);
+      assert.equal(Math.round(Math.min(...elements.map(({ y = 0 }) => y))), 0);
+    }
+
+    // Another board, after a reload: search, filter, insert, undo
+    toScreen = await reopen(page, mockups);
+    await libraryButton.click();
+    await library(page).getByLabel("Search library").fill("photo");
+    await insertButton("Decision").waitFor({ state: "hidden" });
+    await insertButton("Button with photo").waitFor();
+    await library(page).getByLabel("Search library").fill("");
+    await insertButton("Decision").waitFor();
+    await library(page).getByRole("button", { name: "Flows", exact: true }).click();
+    await insertButton("Main button").waitFor({ state: "hidden" });
+    await insertButton("Decision").waitFor();
+    await library(page).getByRole("button", { name: "All", exact: true }).click();
+    await insertButton("Main button").waitFor();
+    await until(
+      async () => (await library(page).locator(".library-preview svg").count()) === 4,
+      "every item has a drawn preview",
+    );
+    assert.equal(await library(page).locator(".library-preview svg image").count(), 1);
+
+    const mockupIds = new Set((await snapshot(mockups)).elements.map(({ id }) => id));
+    async function insert(name: string) {
+      const known = new Set((await snapshot(mockups)).elements.map(({ id }) => id));
+      const { elements } = itemOf(name);
+      await insertButton(name).click();
+      return until(async () => {
+        const added = (await snapshot(mockups)).elements.filter(({ id }) => !known.has(id));
+        return added.length === elements.length ? added : undefined;
+      }, `${name} reached the server`);
+    }
+    const withPhoto = await insert("Button with photo");
+    const image = withPhoto.find(({ type }) => type === "image");
+    assert.equal(image?.fileId, photoId);
+    const left = Math.min(...withPhoto.map(({ x = 0 }) => x));
+    const right = Math.max(...withPhoto.map(({ x = 0, width = 0 }) => x + width));
+    const center = toScreen((left + right) / 2, 0).x;
+    assert.ok(Math.abs(center - 720) < 2, "inserted in the middle of the window");
+    await until(() => painted(page, 0xe8744f), "the inserted image is loaded and painted");
+    const decisions = [await insert("Decision"), await insert("Decision")];
+    for (const decision of decisions) {
+      const byId = new Map(decision.map((el) => [el.id, el]));
+      const arrow = decision.find(({ type }) => type === "arrow");
+      assert.equal(byId.get(arrow?.startBinding?.elementId ?? "")?.type, "ellipse");
+      assert.equal(byId.get(arrow?.endBinding?.elementId ?? "")?.type, "diamond");
+      for (const el of decision) {
+        if (el.type === "text") assert.ok(byId.has(el.containerId ?? ""), "label keeps its shape");
+        for (const bound of el.boundElements ?? []) assert.ok(byId.has(bound.id));
+      }
+    }
+    const framed = await insert("Product card");
+    const frame = framed.find(({ type }) => type === "frame");
+    assert.equal(framed.filter(({ frameId }) => frameId === frame?.id).length, 3);
+    const inserted = [withPhoto, ...decisions, framed].flat();
+    assert.equal(new Set(inserted.map(({ id }) => id)).size, inserted.length);
+    await connected(page);
+    assert.equal(await page.locator(".message").count(), 0, "every inserted element was accepted");
+    for (const step of [framed, ...[...decisions].reverse()]) {
+      await page.locator(".excalidraw").focus();
+      await page.keyboard.press("Control+z");
+      const ids = new Set(step.map(({ id }) => id));
+      await until(
+        async () => !(await snapshot(mockups)).elements.some(({ id }) => ids.has(id)),
+        "one undo removes one insertion",
+      );
+    }
+    await page.keyboard.press("Escape");
+    await connected(page);
+    assert.ok(
+      (await snapshot(mockups)).elements.some(({ id }) => mockupIds.has(id)),
+      "undo keeps older elements",
+    );
+    await reopen(page, kit);
+    await libraryButton.click();
+    await until(
+      async () => (await library(page).locator(".library-preview svg").count()) === 4,
+      "previews after a reload",
+    );
+    await page.locator(".excalidraw").focus();
+    await screenshot(page, "03-desktop-my-library");
+
+    await library(page).locator(".library-item").filter({ hasText: "Main button" }).first().hover();
+    await library(page).getByRole("button", { name: "Actions for Main button" }).click();
+    await page.getByRole("button", { name: "Rename or move" }).locator("visible=true").click();
+    await library(page).getByLabel("Name", { exact: true }).fill("Call to action");
+    await library(page).getByLabel("Category", { exact: true }).fill("Buttons");
+    await library(page).getByRole("button", { name: "Save", exact: true }).click();
+    await insertButton("Call to action").waitFor();
+    await library(page).getByRole("button", { name: "Buttons", exact: true }).click();
+    await insertButton("Decision").waitFor({ state: "hidden" });
+    assert.deepEqual(
+      (await libraryItems()).filter(({ category }) => category === "Buttons").map((i) => i.name),
+      ["Call to action"],
+    );
+    await library(page).getByRole("button", { name: "Actions for Call to action" }).click();
+    await page.getByRole("button", { name: "Delete…" }).locator("visible=true").click();
+    await library(page).getByRole("button", { name: "Delete", exact: true }).click();
+    await insertButton("Call to action").waitFor({ state: "hidden" });
+    // The filter of an empty category would hide everything else.
+    await insertButton("Decision").waitFor();
+    assert.equal((await libraryItems()).length, 3);
+    const closeLibrary = library(page).getByRole("button", { name: "Close library" });
+    await closeLibrary.click();
+    await library(page).waitFor({ state: "hidden" });
+
+    // Large items make pages shorter than requested, and linked shapes insert like any other
+    const linkedItem = await client.createLibraryItem({
+      name: "Linked button",
+      elements: itemOf("Main button").elements.map((el) => ({ ...el, link: `${origin}/linked` })),
+    });
+    const shortPages = /\/api\/library\?/;
+    const offsets: (string | null)[] = [];
+    await page.route(shortPages, (route) => {
+      const url = new URL(route.request().url());
+      offsets.push(url.searchParams.get("offset"));
+      url.searchParams.set("limit", "2");
+      return route.continue({ url: url.href });
+    });
+    await libraryButton.click();
+    await insertButton("Linked button").waitFor();
+    const cards = library(page).locator(".library-item");
+    assert.equal(await cards.count(), 2);
+    const showMore = library(page).getByRole("button", { name: "Show more" });
+    await showMore.click();
+    await showMore.waitFor({ state: "hidden" });
+    assert.equal(await cards.count(), 4);
+    assert.equal(offsets.at(-1), "2", "the next page starts where the server stopped");
+    await page.unroute(shortPages);
+
+    const linkedPreview = insertButton("Linked button").locator(".library-preview");
+    await linkedPreview.locator("svg").waitFor();
+    assert.ok((await linkedPreview.locator("svg path").count()) > 0, "the linked shape is drawn");
+    assert.equal(await linkedPreview.locator("a").count(), 0);
+    assert.equal(
+      await linkedPreview.evaluate((preview) => getComputedStyle(preview).pointerEvents),
+      "none",
+    );
+    const boardUrl = page.url();
+    const openPages = context.pages().length;
+    const kitCount = (await snapshot(kit)).elements.length;
+    const previewBox = await linkedPreview.boundingBox();
+    assert.ok(previewBox);
+    // A plain click at this position hits whatever is on top there.
+    await page.mouse.click(
+      previewBox.x + previewBox.width / 2,
+      previewBox.y + previewBox.height / 2,
+    );
+    await until(
+      async () => (await snapshot(kit)).elements.length === kitCount + linkedItem.elements.length,
+      "the linked item was inserted",
+    );
+    assert.equal(page.url(), boardUrl);
+    assert.equal(context.pages().length, openPages);
+    await page.locator(".excalidraw").focus();
+    await page.keyboard.press("Control+z");
+    await until(
+      async () => (await snapshot(kit)).elements.length === kitCount,
+      "undo removes the linked item",
+    );
+    await client.deleteLibraryItem(linkedItem.id);
+    await closeLibrary.click();
+    await library(page).waitFor({ state: "hidden" });
+
+    // Our controls never cover Excalidraw's, at any size
+    async function checkLayout(target: Page, width: number, height: number) {
+      await target.setViewportSize({ width, height });
+      await target.reload();
+      await connected(target);
+      await target.waitForTimeout(400);
+      const names = [".main-menu-trigger", ".switcher", ".App-toolbar:has(input)", ".tools"];
+      names.push(".mobile-misc-tools-container", ".undo-redo-buttons", ".App-bottom-bar .Island");
+      const found: { name: string; x: number; y: number; width: number; height: number }[] = [];
+      for (const name of names) {
+        const box = await target
+          .locator(name)
+          .first()
+          .boundingBox({ timeout: 100 })
+          .catch(() => null);
+        if (box?.width) found.push({ name, ...box });
+      }
+      const size = `${width}×${height}`;
+      for (const [index, a] of found.entries()) {
+        assert.ok(a.x >= 0 && a.x + a.width <= width, `${a.name} fits at ${size}`);
+        assert.ok(a.y >= 0 && a.y + a.height <= height, `${a.name} fits at ${size}`);
+        for (const b of found.slice(index + 1)) {
+          if (a.name === ".main-menu-trigger" && b.name.startsWith(".App-bottom-bar")) continue;
+          const apart =
+            a.x + a.width <= b.x ||
+            b.x + b.width <= a.x ||
+            a.y + a.height <= b.y ||
+            b.y + b.height <= a.y;
+          assert.ok(apart, `${a.name} and ${b.name} don't overlap at ${size}`);
+        }
+      }
+      for (const name of [".switcher", ".tools", ".main-menu-trigger"]) {
         assert.ok(
-          box && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
-          `controls fit at ${viewport.width}×${viewport.height}`,
+          found.some((entry) => entry.name === name),
+          `${name} is visible at ${size}`,
         );
       }
     }
-    await mobileChat.close();
-    await page.goto(`${origin}/boards/${architecture}`);
-    await connected(page);
+    for (const [width, height] of [
+      [1920, 1080],
+      [1280, 720],
+      [1024, 768],
+      [900, 700],
+      [820, 700],
+      [740, 700],
+    ] as const) {
+      await checkLayout(page, width, height);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
 
-    // Small screens
+    // Phones
     const phone = await context.newPage();
     watch(phone);
-    await phone.setViewportSize({ width: 390, height: 844 });
-    await phone.goto(`${origin}/boards/${architecture}`);
-    await connected(phone);
-    const fits = async () =>
+    await phone.goto(`${origin}/boards/${checkout}`);
+    await checkLayout(phone, 844, 390);
+    await checkLayout(phone, 390, 844);
+    const fits = async (target: ReturnType<typeof card>) => {
+      await phone.waitForTimeout(250);
+      const box = await target.boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= 390);
+      assert.ok(box.y >= 108 && box.y + box.height <= 780, "clear of the toolbars");
       assert.ok(
         await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         "no horizontal overflow",
       );
-    await fits();
-    await screenshot(phone, "05-mobile-workspace");
-    await phone.getByRole("button", { name: "Show boards" }).click();
-    await screenshot(phone, "extra-mobile-boards");
-    await phone.getByRole("link", { name: "Moodboard" }).click();
-    await phone.getByRole("heading", { level: 1, name: "Moodboard" }).waitFor();
-    await sidebar(phone).waitFor({ state: "hidden" });
-    await phone.goBack();
+    };
+    await screenshot(phone, "04-mobile-clean");
+    await pin(phone, firstTask).click();
+    await fits(card(phone));
+    await phone.keyboard.press("Escape");
+    await queueButton(phone).click();
+    await phone.getByLabel("Ask about the whole board").waitFor();
+    await fits(phone.locator(".queue"));
+    await phone.keyboard.press("Escape");
+    await phone.getByRole("button", { name: "Magic Pen" }).click();
+    await phone.getByText("Choose where the AI should work").waitFor();
+    await phone.mouse.click(200, 640);
+    await fits(composer(phone));
+    await phone.getByLabel("Task for the AI").fill("Check this on a phone.");
+    await phone.getByRole("button", { name: "Add to queue" }).click();
+    await until(
+      async () => (await pinStatus(phone, "Check this on a phone.")) === "open",
+      "a task from a phone",
+    );
+    await phone.getByRole("button", { name: "Library", exact: true }).click();
+    await fits(library(phone));
+    await library(phone).getByRole("button", { name: "Insert Decision" }).click();
+    await library(phone).waitFor({ state: "hidden" });
+    await phone.keyboard.press("Control+z");
     await connected(phone);
-    await phone.getByRole("button", { name: "Comments, 2 open" }).click();
-    await screenshot(phone, "extra-mobile-comments");
-    await firstThread(phone).getByRole("button", { name: "Rectangle “SQLite”" }).click();
-    await comments(phone).waitFor({ state: "hidden" });
-    await phone.getByRole("button", { name: "Show comment 1" }).click();
-    await firstThread(phone).waitFor();
-    await phone.getByRole("button", { name: "Send to agent" }).first().click();
-    await screenshot(phone, "extra-mobile-feedback");
-    await fits();
-    await phone.getByRole("button", { name: "Close send to agent" }).click();
-    await phone.getByRole("button", { name: "Import Mermaid diagram" }).click();
-    await phone.getByRole("button", { name: "Use an example" }).click();
-    await phone.locator(".mermaid-canvas canvas").waitFor();
-    await screenshot(phone, "extra-mobile-mermaid");
-    await fits();
+    await openBoards(phone);
+    await fits(sidebar(phone));
+    await switchTo(phone, "Moodboard");
     await phone.close();
 
+    // An expired session keeps the open task and its text
+    toScreen = await reopen(page, mockups);
+    await selectAt(page, toScreen(0, 0));
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Shift+M");
+    await page.mouse.click(500, 600);
+    await page.keyboard.type("Keep this text");
+    const cookies = await context.cookies();
+    await context.clearCookies();
+    await page.keyboard.press("Enter");
+    const access = page.getByRole("dialog", { name: "Board access token" });
+    await access.waitFor();
+    await access.getByLabel("Board access token").fill(token);
+    await access.getByRole("button", { name: "Sign In" }).click();
+    await access.waitFor({ state: "hidden" });
+    assert.ok(cookies.length);
+    await connected(page);
+    await pin(page, "Not saved: Keep this text").click();
+    await card(page).getByText("Sign in, then try again.").waitFor();
+    await card(page).getByRole("button", { name: "Try again" }).click();
+    await until(
+      async () => (await pinStatus(page, "Keep this text")) === "open",
+      "the task was saved after signing in",
+    );
+
     // Deleting an open board, and deleting a project that still has boards
-    await page.getByRole("button", { name: "Show boards" }).click();
+    const viewer = await context.newPage();
+    watch(viewer);
+    await viewer.goto(`${origin}/boards/${architecture}`);
+    await connected(viewer);
+    await switchTo(page, "Sync architecture");
     await boardAction(page, "Sync architecture", "Delete…");
     await dialog(page, "Delete “Sync architecture”?")
       .getByRole("button", { name: "Delete board" })
       .click();
     await until(() => boardOf(page) === "default", "left the deleted board");
-    await other.getByRole("heading", { name: "This board isn't available" }).waitFor();
-    await other.getByRole("heading", { level: 1, name: "Board not found" }).waitFor();
-    await screenshot(other, "extra-board-missing");
-    await other.getByRole("button", { name: "Open the default board" }).click();
-    await connected(other);
+    await viewer.getByRole("heading", { name: "This board isn't available" }).waitFor();
+    await title(viewer, "Board not found").waitFor();
+    assert.ok(await viewer.getByRole("button", { name: "Magic Pen" }).isDisabled());
+    await screenshot(viewer, "extra-board-missing");
+    await viewer.getByRole("button", { name: "Open the default board" }).click();
+    await connected(viewer);
+    await openBoards(page);
     await sidebar(page).getByRole("button", { name: "Actions for project Studio" }).click();
     await page.getByRole("button", { name: "Delete…" }).locator("visible=true").click();
     const removeProject = dialog(page, "Delete “Studio”?");
-    await removeProject.getByText("2 boards will move to “Default”.").waitFor();
+    await removeProject.getByText("3 boards will move to “Default”.").waitFor();
     await removeProject.getByRole("button", { name: "Delete project" }).click();
     await removeProject.waitFor({ state: "hidden" });
-    const left = project.array().parse(await get("/api/projects"));
-    assert.ok(!left.some(({ id }) => id === studio.id));
-    assert.equal(left.find(({ id }) => id === engine.id)?.parentId, null);
+    const remaining = project.array().parse(await get("/api/projects"));
+    assert.ok(!remaining.some(({ id }) => id === studio.id));
+    assert.equal(remaining.find(({ id }) => id === engine.id)?.parentId, null);
     assert.equal((await boards()).find(({ id }) => id === moodboard)?.projectId, "default");
 
     assert.deepEqual([...external], [], "no external requests");
     assert.deepEqual(problems, []);
     console.log(
-      "Chromium passed projects and boards, guarded board switches, Mermaid import, live comments, agent delivery with retry, agent chat over JSON webhooks and MCP, and small screens.",
+      "Chromium passed the minimal chrome, projects and guarded board switches, Magic Pen tasks with and without a webhook, live agent work over MCP with discard, reference frames, the personal library, and all layouts.",
     );
   } catch (error) {
     for (const context of browser.contexts()) {
@@ -1360,6 +1672,8 @@ try {
   }
 } finally {
   await server.stop();
+  await quiet.stop();
   await receiver.stop(true);
   await rm(directory, { recursive: true, force: true });
+  await rm(quietDirectory, { recursive: true, force: true });
 }

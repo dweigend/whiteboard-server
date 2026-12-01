@@ -21,8 +21,7 @@ export default defineConfig({
       name: "whiteboard-excalidraw-assets",
       enforce: "pre",
       resolveId(id, importer) {
-        // Excalidraw's own Mermaid menu and paste insert images without uploading them.
-        // Only the board's import dialog gets the real package.
+        // Mermaid imports go through the board API. Keep Excalidraw's optional converter disabled.
         if (
           id === "@excalidraw/mermaid-to-excalidraw" &&
           importer?.includes("/@excalidraw/excalidraw/")
@@ -33,7 +32,7 @@ export default defineConfig({
       },
       load(id) {
         if (id === noMermaid) {
-          return "export function parseMermaidToExcalidraw() { throw new Error('Use the Mermaid button above the board instead.'); }";
+          return "export function parseMermaidToExcalidraw() { throw new Error('Use the board API to import Mermaid diagrams.'); }";
         }
       },
       transform(code, id) {
