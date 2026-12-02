@@ -11,6 +11,18 @@ Bun serves the web app and API, SQLite stores boards, and WebSockets carry live 
 - **Collect moodboard references.** Press **Shift+I** and click to set an Insertion Mark. Imported images are resized and placed in a grid, with their source and dominant colors recorded. The [Whiteboard Collector](extensions/browser-collector/) extension adds per-window Board Mode, a 300 ms hold-to-collect gesture, and region capture. Moodboard reference frames make collections discoverable in agent summaries, and the server-backed library keeps reusable elements available across browsers.
 - **Edit boards from an agent or script.** Connect to Streamable HTTP at `/mcp`, use the stateless CLI and MCP stdio bridge, or call the REST API. Turn Mermaid diagrams into editable board elements with `import_mermaid`, or import existing `.tldr` and `.tldraw` drawings with the standalone MIT importer.
 
+![API Architecture board with a four-step request flow, a palette reference frame, and the AI tasks queue showing a bound agent and microphone](docs/images/magic-pen-agents.png)
+
+*See the bound agent and queued work, then type or dictate a new task.*
+
+![Coastal Moodboard with three illustrations arranged in a reference frame, a violet insertion mark, and the Collector popup with Board Mode enabled](docs/images/moodboard-collector.png)
+
+*Set an insertion mark for a new collection or send images straight to a reference frame. The Collector sizes and arranges them in a grid.*
+
+![Boards popover with two projects and a copy-link button next to the active board, alongside a Library panel with three reusable diagram elements](docs/images/boards-library.png)
+
+*Copy a board link from the Boards list and reuse saved diagram elements from your personal library.*
+
 ## Mermaid imports
 
 `import_mermaid` supports flowcharts (`flowchart` or `graph`) with node shapes, labeled edges, and single-level subgraphs. It also supports `sequenceDiagram` with participants, messages, and notes, and `classDiagram` with classes, members, and relationships. The importer skips styling and click directives in flowcharts and class diagrams.
