@@ -11,26 +11,41 @@
     <main>
       <label class="mode">
         <span class="dot" aria-hidden="true"></span>
-        <span>Board Mode (this window)</span>
+        <span class="mode-text">
+          <span class="mode-title">Board Mode</span>
+          <span class="mode-sub">This window</span>
+        </span>
         <input id="board-mode" name="board-mode" autocomplete="off" type="checkbox" role="switch" disabled>
       </label>
-      <form id="settings">
-        <label for="origin">Whiteboard URL</label>
-        <input id="origin" name="origin" autocomplete="off" type="url" required spellcheck="false" placeholder="http://127.0.0.1:3000">
-        <div class="size-row">
-          <label for="max-edge">Max image size (px)</label>
-          <input id="max-edge" name="max-edge" autocomplete="off" inputmode="numeric" type="number" min="120" max="420" step="1" required>
-        </div>
-        <div class="permission-row">
-          <label><input id="all-sites" name="all-sites" autocomplete="off" type="checkbox" disabled> Allow all websites</label>
-          <button id="save" type="submit" disabled>Save</button>
-        </div>
-      </form>
+
       <div class="actions">
         <button id="open" class="primary" type="button" disabled>Open Board</button>
         <button id="capture" type="button" disabled>Capture Region</button>
       </div>
-      <p class="hint">Hold any image 0.3s · Press 1–9 for frame · Alt+Drag to crop</p>
+
+      <div class="hints" aria-label="Shortcuts">
+        <span>Hold 0.3s</span>
+        <span>1–9 Frame</span>
+        <span>Alt+Drag</span>
+      </div>
+
+      <details class="settings-panel">
+        <summary>Settings</summary>
+        <form id="settings">
+          <label class="field-label" for="origin">Whiteboard URL</label>
+          <input id="origin" name="origin" autocomplete="off" type="url" required spellcheck="false" placeholder="http://127.0.0.1:3000">
+          <div class="size-row">
+            <label for="max-edge">Max size (px)</label>
+            <input id="max-edge" name="max-edge" autocomplete="off" inputmode="numeric" type="number" min="120" max="420" step="1" required>
+          </div>
+          <label class="checkbox-row">
+            <input id="all-sites" name="all-sites" autocomplete="off" type="checkbox" disabled>
+            <span>Allow all websites</span>
+          </label>
+          <button id="save" type="submit" disabled>Save settings</button>
+        </form>
+      </details>
+
       <p id="status" role="status"></p>
     </main>
   </body>
