@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Whiteboard Collector",
+  "version": "0.1.0",
+  "description": "Collect images and screen regions on your Whiteboard.",
+  "permissions": ["activeTab", "tabs", "storage", "contextMenus", "scripting"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "web_accessible_resources": [
+    { "resources": ["shared.js"], "matches": ["https://*/*", "http://*/*"] }
+  ],
+  "commands": {
+    "toggle-board-mode": {
+      "suggested_key": { "default": "Alt+Shift+B" },
+      "description": "Toggle Board Mode in this window"
+    },
+    "switch-to-board": {
+      "suggested_key": { "default": "Alt+Shift+W" },
+      "description": "Switch between the board and source tab"
+    },
+    "capture-region": {
+      "suggested_key": { "default": "Alt+Shift+C" },
+      "description": "Capture a region"
+    }
+  }
+}

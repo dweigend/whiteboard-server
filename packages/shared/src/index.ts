@@ -131,9 +131,16 @@ export const liveElement = storedLiveElement
       requireField(field, el[field] !== undefined);
     }
     const whiteboard = el.customData?.whiteboard;
-    if (typeof whiteboard === "object" && whiteboard !== null && "ref" in whiteboard) {
-      for (const issue of referenceFrameMeta.safeParse(whiteboard.ref).error?.issues ?? []) {
-        ctx.addIssue({ ...issue, path: ["customData", "whiteboard", "ref", ...issue.path] });
+    if (typeof whiteboard === "object" && whiteboard !== null) {
+      for (const [field, schema] of [
+        ["ref", referenceFrameMeta],
+        ["import", imageImportMetadata],
+      ] as const) {
+        if (!Object.hasOwn(whiteboard, field)) continue;
+        const value = (whiteboard as Record<string, unknown>)[field];
+        for (const issue of schema.safeParse(value).error?.issues ?? []) {
+          ctx.addIssue({ ...issue, path: ["customData", "whiteboard", field, ...issue.path] });
+        }
       }
     }
     // Previously stored scenes still use the read schema above.
@@ -406,6 +413,27 @@ export function validateAgentBatch(batch: z.output<typeof agentBatchInput>, ctx:
 export const restoreBatch = z.object({ expectedRevision: counter, idempotencyKey: id });
 export const sessionRequest = z.object({ token: z.string().min(1).max(4096) });
 
+export const serverCapabilities = z.object({ transcribe: z.boolean() });
+export const transcriptionResponse = z.object({ text: z.string() });
+export const transcriptionLanguage = z.string().regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/);
+const importUrl = httpUrl.refine((value) => value.length <= 2048, "URL exceeds 2048 characters");
+export const imageImportMetadata = z.object({
+  sourceUrl: importUrl.optional(),
+  pageUrl: importUrl.optional(),
+  pageTitle: z.string().trim().min(1).max(300).optional(),
+  capturedAt: z.string().datetime(),
+  dominantColors: z
+    .array(z.string().regex(/^#[0-9a-fA-F]{6}$/))
+    .max(5)
+    .optional(),
+});
+export type ServerCapabilities = z.infer<typeof serverCapabilities>;
+export type TranscriptionResponse = z.infer<typeof transcriptionResponse>;
+export type ImageImportMetadata = z.infer<typeof imageImportMetadata>;
+
+const blankToUndefined = (value: unknown) =>
+  typeof value === "string" ? value.trim() || undefined : value;
+
 export const envSchema = z.object({
   HOST: z.string().default("127.0.0.1"),
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
@@ -425,6 +453,14 @@ export const envSchema = z.object({
     }, "Public base URL cannot include a query or fragment")
     .optional(),
   FEEDBACK_TARGETS_JSON: feedbackTargetsJson.optional(),
+  STT_ENDPOINT_URL: z.preprocess(blankToUndefined, httpUrl.optional()),
+  STT_API_KEY: z.preprocess(blankToUndefined, z.string().optional()),
+  STT_MODEL: z.preprocess(blankToUndefined, z.string().default("whisper-1")),
+  STT_LANGUAGE: z.preprocess(blankToUndefined, transcriptionLanguage.optional()),
+  STT_TIMEOUT_MS: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(1000).max(120000).default(30000),
+  ),
 });
 
 const normalizedStoredElement = storedLiveElement.transform((el) => normalizeStoredElement(el));

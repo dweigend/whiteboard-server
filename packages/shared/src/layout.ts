@@ -3,6 +3,101 @@ import type { LiveElement } from "./index";
 import { type Bounds, id } from "./primitives";
 import { brokenReferences } from "./references";
 
+export const MOODBOARD_DEFAULT_MAX_EDGE = 420;
+export const MOODBOARD_MIN_MAX_EDGE = 120;
+export const MOODBOARD_MAX_MAX_EDGE = 420;
+const moodboardMinEdge = 16;
+
+function positiveFinite(value: number) {
+  return Number.isFinite(value) && value > 0;
+}
+
+export function clampMoodboardMaxEdge(value = MOODBOARD_DEFAULT_MAX_EDGE) {
+  return Number.isFinite(value)
+    ? Math.min(MOODBOARD_MAX_MAX_EDGE, Math.max(MOODBOARD_MIN_MAX_EDGE, value))
+    : MOODBOARD_DEFAULT_MAX_EDGE;
+}
+
+export function fitMoodboardSize(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxEdge = MOODBOARD_DEFAULT_MAX_EDGE,
+): { width: number; height: number } {
+  const [width, height] =
+    positiveFinite(naturalWidth) && positiveFinite(naturalHeight)
+      ? [naturalWidth, naturalHeight]
+      : [320, 240];
+  const scale = Math.min(1, clampMoodboardMaxEdge(maxEdge) / Math.max(width, height));
+  return {
+    width: Math.max(moodboardMinEdge, width * scale),
+    height: Math.max(moodboardMinEdge, height * scale),
+  };
+}
+
+export function planMoodboardSlot({
+  anchor,
+  naturalWidth,
+  naturalHeight,
+  slotIndex,
+  maxEdge = MOODBOARD_DEFAULT_MAX_EDGE,
+  columns = 4,
+  gap = 20,
+  frameBounds,
+  existingFrameItemCount,
+}: {
+  anchor: { x: number; y: number };
+  naturalWidth: number;
+  naturalHeight: number;
+  slotIndex: number;
+  maxEdge?: number;
+  columns?: number;
+  gap?: number;
+  frameBounds?: Bounds | null;
+  existingFrameItemCount?: number;
+}) {
+  const index = Number.isSafeInteger(slotIndex) ? Math.max(0, slotIndex) : 0;
+  const nextSlotIndex = index + 1;
+  const edge = clampMoodboardMaxEdge(maxEdge);
+  const spacing = Number.isFinite(gap) ? Math.max(0, gap) : 20;
+  const columnLimit = Number.isSafeInteger(columns) ? Math.max(1, columns) : 4;
+  if (frameBounds && positiveFinite(frameBounds.width) && positiveFinite(frameBounds.height)) {
+    const padding = Math.min(20, frameBounds.width / 4, frameBounds.height / 4);
+    const innerWidth = frameBounds.width - 2 * padding;
+    const innerHeight = frameBounds.height - 2 * padding;
+    const frameColumns = Math.min(
+      columnLimit,
+      Math.max(1, Math.ceil(innerWidth / (edge + spacing))),
+    );
+    const cellWidth = Math.min(edge, (innerWidth - (frameColumns - 1) * spacing) / frameColumns);
+    const cellHeight = Math.min(edge, innerHeight);
+    const pitchX = cellWidth + spacing;
+    const pitchY = cellHeight + spacing;
+    const frameRows = Math.floor((innerHeight - cellHeight) / pitchY) + 1;
+    const count =
+      existingFrameItemCount !== undefined && Number.isSafeInteger(existingFrameItemCount)
+        ? Math.max(0, existingFrameItemCount)
+        : index;
+    // Keep placements inside the frame by reusing slots once the grid is full.
+    const slot = count % (frameColumns * frameRows);
+    const size = fitMoodboardSize(naturalWidth, naturalHeight, edge);
+    const scale = Math.min(1, cellWidth / size.width, cellHeight / size.height);
+    return {
+      x: frameBounds.x + padding + (slot % frameColumns) * pitchX,
+      y: frameBounds.y + padding + Math.floor(slot / frameColumns) * pitchY,
+      width: size.width * scale,
+      height: size.height * scale,
+      nextSlotIndex,
+    };
+  }
+  const pitch = edge + spacing;
+  return {
+    x: anchor.x + (index % columnLimit) * pitch,
+    y: anchor.y + Math.floor(index / columnLimit) * pitch,
+    ...fitMoodboardSize(naturalWidth, naturalHeight, edge),
+    nextSlotIndex,
+  };
+}
+
 function boundsFromEdges(left: number, top: number, right: number, bottom: number): Bounds {
   return { x: left, y: top, width: right - left, height: bottom - top };
 }

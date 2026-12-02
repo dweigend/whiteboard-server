@@ -98,6 +98,21 @@ test("requires every base renderer field on live elements", () => {
   expect(liveElement.parse({ ...rectangle, opacity: 0, roundness: {} }).roundness).toEqual({});
 });
 
+test("validates import URLs in live element metadata", () => {
+  const capturedAt = "2026-01-01T00:00:00.000Z";
+  const withImport = (sourceUrl: string, pageUrl: string) => ({
+    ...rectangle,
+    customData: { whiteboard: { import: { capturedAt, sourceUrl, pageUrl } } },
+  });
+  const url = "https://example.test/image.png";
+  expect(liveElement.safeParse(withImport(url, url)).success).toBe(true);
+  const invalid = liveElement.safeParse(withImport("javascript:alert(1)", "file:///image.png"));
+  expect(invalid.error?.issues.map(({ path }) => path)).toEqual([
+    ["customData", "whiteboard", "import", "sourceUrl"],
+    ["customData", "whiteboard", "import", "pageUrl"],
+  ]);
+});
+
 test("accepts unknown custom metadata and refuses nested inline image data", () => {
   const base = { batchId: "a", senderClientId: "b", baseRevision: 0 };
   const el = rectangle;

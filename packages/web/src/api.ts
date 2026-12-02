@@ -10,7 +10,9 @@ import {
   libraryItem,
   libraryListResponse,
   project,
+  serverCapabilities,
   sha256,
+  transcriptionResponse,
 } from "@whiteboard/shared";
 import { RequestError, post, request } from "./sync";
 
@@ -161,8 +163,21 @@ export const retryFeedback = (
   input: Pick<FeedbackInput, "expectedAgentId"> = {},
 ) => receipt(`${feedback(board)}/${delivery}/retry`, post(input));
 
-export async function uploadAsset(body: Blob) {
-  const response = await request("/api/assets", { method: "POST", body });
+export const getCapabilities = async (signal?: AbortSignal) =>
+  read(serverCapabilities, await request("/api/capabilities", { signal }));
+
+export async function transcribeAudio(blob: Blob, language?: string, signal?: AbortSignal) {
+  const body = new FormData();
+  body.set("file", blob, "recording");
+  if (language) body.set("language", language);
+  return read(
+    transcriptionResponse,
+    await request("/api/transcribe", { method: "POST", body, signal }),
+  );
+}
+
+export async function uploadAsset(body: Blob, signal?: AbortSignal) {
+  const response = await request("/api/assets", { method: "POST", body, signal });
   const result = (await response.json()) as { sha256?: unknown };
   const parsed = sha256.safeParse(result?.sha256);
   if (!parsed.success) throw new Error("Invalid asset hash returned by server.");

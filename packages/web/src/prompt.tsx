@@ -12,7 +12,8 @@ import {
   suggestionsFor,
   tokenAt,
 } from "./shortcuts";
-import { IconButton } from "./ui";
+import { ErrorText, IconButton } from "./ui";
+import { useVoiceInput } from "./voice";
 
 /**
  * Suggests commands and frames for a textarea. The list opens while the operator types.
@@ -121,13 +122,29 @@ export function PromptField({
   const optionId = (index: number) => `${listId}-${index}`;
   const open = items.length > 0;
   const body = value.trim();
+  const voice = useVoiceInput((text) => {
+    const separator = value && !/\s$/.test(value) ? " " : "";
+    onChange((value + separator + text).slice(0, PROMPT_LIMIT));
+    input.current?.focus({ preventScroll: true });
+  });
+  const recording = voice.phase === "recording";
+  const busy = voice.phase === "starting" || voice.phase === "transcribing";
+  const micLabel = recording
+    ? "Stop recording"
+    : voice.phase === "transcribing"
+      ? "Cancel transcription"
+      : voice.phase === "starting"
+        ? "Cancel microphone startup"
+        : "Microphone";
 
   useEffect(() => {
     if (autoFocus) input.current?.focus({ preventScroll: true });
   }, [autoFocus, input]);
 
   function submit() {
-    if (body && !disabled) onSubmit(body);
+    if (!body || disabled) return;
+    voice.cancel();
+    onSubmit(body);
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -161,6 +178,18 @@ export function PromptField({
           onBlur={list.onBlur}
           onKeyDown={onKeyDown}
         />
+        {voice.available && (
+          <IconButton
+            className="prompt-mic"
+            icon={recording ? "stop" : busy ? "spinner" : "mic"}
+            label={micLabel}
+            title={voice.phase === "idle" ? "Dictate prompt" : micLabel}
+            data-phase={voice.phase}
+            aria-busy={busy}
+            disabled={disabled && voice.phase === "idle"}
+            onClick={voice.toggle}
+          />
+        )}
         <IconButton
           type="submit"
           className="prompt-send"
@@ -170,6 +199,7 @@ export function PromptField({
           disabled={!body || disabled}
         />
       </form>
+      <ErrorText>{voice.error}</ErrorText>
       {open && (
         <div
           id={listId}

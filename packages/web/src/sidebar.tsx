@@ -1,5 +1,5 @@
 import type { BoardMetadata, FeedbackTarget, Project } from "@whiteboard/shared";
-import { type MouseEvent, useState } from "react";
+import { type MouseEvent, useEffect, useRef, useState } from "react";
 import {
   type BoardInput,
   createBoard,
@@ -105,6 +105,7 @@ export function Sidebar({
           <span className="row-name">{board.name}</span>
           {board.archivedAt !== null && <span className="tag">Archived</span>}
         </a>
+        <CopyBoardLink boardId={board.id} />
         <Menu label={`Actions for board ${board.name}`}>
           <button type="button" onClick={() => setEditing({ kind: "edit-board", board })}>
             Board settings…
@@ -260,6 +261,77 @@ export function Sidebar({
         />
       )}
     </>
+  );
+}
+
+async function copyText(text: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch {
+    // Older browsers and denied clipboard access can still support a selection-based copy.
+  }
+
+  const focused = document.activeElement;
+  const selection = document.getSelection();
+  const ranges = selection
+    ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index))
+    : [];
+  const input = document.createElement("textarea");
+  input.value = text;
+  input.readOnly = true;
+  input.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  document.body.append(input);
+  try {
+    input.select();
+    return document.execCommand("copy");
+  } finally {
+    input.remove();
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+    if (selection && ranges.length) {
+      selection.removeAllRanges();
+      for (const range of ranges) selection.addRange(range);
+    }
+  }
+}
+
+function CopyBoardLink({ boardId }: { boardId: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const timer = useRef<number | undefined>(undefined);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(timer.current);
+    };
+  }, []);
+
+  async function copy(event: MouseEvent) {
+    event.stopPropagation();
+    const url = new URL(`/boards/${encodeURIComponent(boardId)}`, window.location.origin);
+    const copied = await copyText(url.href).then(
+      (result) => result !== false,
+      () => false,
+    );
+    if (!mounted.current) return;
+    clearTimeout(timer.current);
+    setState(copied ? "copied" : "failed");
+    timer.current = window.setTimeout(() => setState("idle"), 1500);
+  }
+
+  const label = state === "copied" ? "Board link copied" : "Copy board link";
+  return (
+    <IconButton
+      className="row-action"
+      icon={state === "copied" ? "check" : state === "failed" ? "alert" : "link"}
+      label={label}
+      title={state === "copied" ? "Copied" : state === "failed" ? "Could not copy link" : label}
+      onClick={copy}
+    />
   );
 }
 

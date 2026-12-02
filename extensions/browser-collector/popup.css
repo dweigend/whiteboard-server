@@ -1,0 +1,180 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --fg: #24232c;
+  --muted: #585664;
+  --border: #858291;
+  --surface: #f5f4f8;
+  --accent: #554fc6;
+  --button-text: #fff;
+  --error: #a42136;
+  font: 14px / 1.35 system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #201f27;
+    --fg: #f2f1f8;
+    --muted: #bcb9c9;
+    --border: #898698;
+    --surface: #2b2a34;
+    --accent: #b2adff;
+    --button-text: #232133;
+    --error: #ff9eae;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  inline-size: min(340px, 100vw);
+  background: var(--bg);
+  color: var(--fg);
+}
+
+main {
+  display: grid;
+  padding: 16px;
+  gap: 14px;
+}
+
+form {
+  display: grid;
+  gap: 8px;
+}
+
+.mode,
+.size-row,
+.permission-row,
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mode {
+  font-weight: 650;
+  min-block-size: 32px;
+}
+.mode span:nth-child(2) {
+  flex: 1;
+}
+
+.dot {
+  inline-size: 8px;
+  block-size: 8px;
+  flex: 0 0 8px;
+  border-radius: 50%;
+  background: var(--border);
+}
+.mode:has(:checked) .dot {
+  background: var(--accent);
+}
+
+input,
+button {
+  font: inherit;
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+input[role="switch"] {
+  appearance: none;
+  flex: 0 0 38px;
+  margin: 0;
+  inline-size: 38px;
+  block-size: 26px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  display: grid;
+  align-items: center;
+  padding: 3px;
+  cursor: pointer;
+}
+
+input[role="switch"]::after {
+  content: "";
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+input[role="switch"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[role="switch"]:checked::after {
+  justify-self: end;
+  background: var(--button-text);
+}
+
+input[type="url"],
+input[type="number"],
+button {
+  min-inline-size: 0;
+  min-block-size: 36px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--surface);
+  color: var(--fg);
+}
+
+input[type="number"] {
+  inline-size: 76px;
+}
+
+button {
+  cursor: pointer;
+  font-weight: 600;
+}
+button:disabled,
+input:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+button:enabled:hover {
+  border-color: var(--accent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.permission-row label {
+  display: flex;
+  align-items: center;
+  min-block-size: 32px;
+  gap: 4px;
+}
+
+.actions button {
+  flex: 1 1 0;
+}
+
+.primary {
+  background: var(--accent);
+  color: var(--button-text);
+  border-color: var(--accent);
+}
+
+.hint,
+#status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+#status:empty {
+  display: none;
+}
+#status[data-error="true"] {
+  color: var(--error);
+}

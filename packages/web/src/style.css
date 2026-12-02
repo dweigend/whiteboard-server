@@ -1892,7 +1892,7 @@ kbd {
 }
 
 /* In a narrow window, Excalidraw's toolbar takes the whole first row. */
-@media (max-width: 899px) {
+@media (max-width: 959px) {
   .stage:not(:has(.excalidraw--mobile)) {
     --chrome-top: 112px;
 
@@ -1937,7 +1937,7 @@ kbd {
   & .switcher-slot {
     top: 72px;
     left: 12px;
-    max-width: calc(100% - 150px);
+    max-width: calc(100% - 172px);
   }
 
   /* This is inside Excalidraw's toolbar area, which starts 16px from the edges. */
@@ -2036,5 +2036,48 @@ kbd {
       animation: none !important;
       transition: none !important;
     }
+  }
+}
+
+.insertion-layer {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.insertion-mark {
+  position: absolute;
+  color: var(--accent);
+  transform: translate(-50%, -50%);
+}
+
+.insertion-hint {
+  padding: 6px 12px;
+  pointer-events: none;
+}
+
+.prompt-mic[data-phase="recording"] {
+  color: var(--danger);
+}
+
+.prompt-mic[data-phase="recording"] .icon {
+  animation: recording-pulse 1.4s ease-in-out infinite alternate;
+}
+
+.prompt-mic[aria-busy="true"] .icon {
+  animation: microphone-spin 1s linear infinite;
+}
+
+@keyframes recording-pulse {
+  to {
+    opacity: 0.55;
+  }
+}
+
+@keyframes microphone-spin {
+  to {
+    transform: rotate(360deg);
   }
 }

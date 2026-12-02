@@ -16,7 +16,7 @@ export const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
-export function useMagicPenShortcut(enabled: boolean, onToggle: () => void) {
+export function useBoardShortcut(key: string, enabled: boolean, onToggle: () => void) {
   const toggle = useRef(onToggle);
   useEffect(() => {
     toggle.current = onToggle;
@@ -24,17 +24,18 @@ export function useMagicPenShortcut(enabled: boolean, onToggle: () => void) {
   useEffect(() => {
     if (!enabled) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key.toLowerCase() !== "m" || !event.shiftKey || event.repeat) return;
+      if (event.key.toLowerCase() !== key || !event.shiftKey || event.repeat) return;
       if (event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
       // The canvas can't be reached behind a dialog, so neither can its shortcuts.
       if (isTyping(event.target) || document.querySelector("dialog[open], .excalidraw .Modal"))
         return;
       event.preventDefault();
+      event.stopPropagation();
       toggle.current();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [enabled]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [enabled, key]);
 }
 
 /** Covers the board, but not Excalidraw's controls, until a click picks a place. */

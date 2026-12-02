@@ -1,14 +1,21 @@
+import {
+  CaptureUpdateAction,
+  convertToExcalidrawElements,
+  viewportCoordsToSceneCoords,
+} from "@excalidraw/excalidraw";
+import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { AgentSession, BoardAgentEvent, BoardComment } from "@whiteboard/shared";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listComments, updateBoard } from "./api";
 import { Canvas, type CanvasHandlers, type Editor, type Theme, type View } from "./canvas";
 import { type Chrome, ChromeContext } from "./chrome";
+import { type ScenePoint, createCollector, watchCollector } from "./collector";
 import { CommentFeed, groupPins, isPending } from "./comments";
 import { dispatches as dispatchStore, sending as sendingStore } from "./dispatch";
-import { focusCanvas } from "./floating";
+import { focusCanvas, useScene } from "./floating";
 import { Icon } from "./icons";
 import { LibraryPanel } from "./library-panel";
-import { Composer, Placement, useMagicPenShortcut } from "./magic-pen";
+import { Composer, Placement, useBoardShortcut } from "./magic-pen";
 import { type TaskContext, handOff, outbox, submitTask } from "./outbox";
 import { DraftCard, PinCard } from "./pin-card";
 import { Pins } from "./pins";
@@ -36,6 +43,7 @@ export function BoardView({
   locked,
   theme,
   boardsOpen,
+  switching,
   onTheme,
   onBoards,
   onCloseBoards,
@@ -51,6 +59,7 @@ export function BoardView({
   locked: boolean;
   theme: Theme;
   boardsOpen: boolean;
+  switching: boolean;
   onTheme: () => void;
   onBoards: () => void;
   onCloseBoards: () => void;
@@ -77,6 +86,11 @@ export function BoardView({
   const [commentsError, setCommentsError] = useState("");
   const [open, setOpen] = useState<Open>();
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [placingMark, setPlacingMark] = useState(false);
+  const [mark, setMark] = useState<ScenePoint>();
+  const layout = useRef<{ mark?: ScenePoint; viewport?: ScenePoint; slotIndex: number }>({
+    slotIndex: 0,
+  });
   const [hideDone, setHideDone] = useStored("hide-done", false);
   const dispatches = useStore(dispatchStore);
   const sending = useStore(sendingStore);
@@ -140,6 +154,34 @@ export function BoardView({
   }, [name]);
 
   const enabled = ready && !locked && !missing && editor !== undefined;
+  const collectorEnabled = enabled && !switching;
+  const boardTitle = useRef(name);
+  useLayoutEffect(() => {
+    boardTitle.current = name;
+  }, [name]);
+  useLayoutEffect(() => {
+    if (!editor || !collectorEnabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const collect = createCollector(
+      editor.api,
+      { CaptureUpdateAction, convertToExcalidrawElements, viewportCoordsToSceneCoords },
+      layout.current,
+      signal,
+    );
+    watchCollector(
+      editor.api,
+      collect,
+      () => ({
+        boardId,
+        boardTitle: boardTitle.current,
+        hasInsertionMark: Boolean(layout.current.mark),
+      }),
+      signal,
+    );
+    return () => controller.abort();
+  }, [boardId, collectorEnabled, editor]);
+
   const context: TaskContext | undefined = editor && {
     boardId,
     board,
@@ -166,6 +208,7 @@ export function BoardView({
 
   function show(next: Open) {
     onCloseBoards();
+    setPlacingMark(false);
     setOpen(next);
   }
 
@@ -174,7 +217,30 @@ export function BoardView({
     const target = selectionTarget(editor.api.getSceneElements(), view.selectedIds);
     show(target ? { type: "composer", target } : { type: "placing" });
   }
-  useMagicPenShortcut(enabled, toggleMagicPen);
+  useBoardShortcut("m", enabled, toggleMagicPen);
+
+  function changeMark(point: ScenePoint | undefined) {
+    Object.assign(layout.current, { mark: point, viewport: undefined, slotIndex: 0 });
+    setMark(point);
+    setPlacingMark(false);
+    focusCanvas();
+  }
+
+  function cancelMark() {
+    setPlacingMark(false);
+    focusCanvas();
+  }
+
+  function toggleMark() {
+    if (placingMark) return cancelMark();
+    if (mark) return changeMark(undefined);
+    onCloseBoards();
+    setOpen(undefined);
+    setPlacingMark(true);
+    focusCanvas();
+  }
+  useBoardShortcut("i", collectorEnabled, toggleMark);
+  useEscape(placingMark, cancelMark);
 
   // Excalidraw focuses the links in its help dialog, which are hidden here. The focus stays
   // outside, where the dialog doesn't see Escape.
@@ -205,6 +271,8 @@ export function BoardView({
     armed,
     queueOpen: open?.type === "queue",
     libraryOpen,
+    marking: placingMark || Boolean(mark),
+    onInsertionMark: toggleMark,
     pending: missing ? 0 : (pins?.filter(isPending).length ?? 0) + drafts.length,
     working: pins?.some(({ status }) => status === "working") ?? false,
     grid: view.grid,
@@ -240,6 +308,21 @@ export function BoardView({
           theme={theme}
           handlers={handlers}
         />
+        {editor && mark && <InsertionMark api={editor.api} mark={mark} />}
+        {editor && collectorEnabled && placingMark && (
+          <>
+            {/* biome-ignore lint/a11y/useKeyWithClickEvents: clicking the canvas picks an exact coordinate. */}
+            <div
+              className="placement"
+              onClick={(event) =>
+                changeMark(viewportCoordsToSceneCoords(event, editor.api.getAppState()))
+              }
+            />
+            <output className="surface placement-hint insertion-hint">
+              Click canvas to set insertion mark
+            </output>
+          </>
+        )}
         <div className="switcher-slot">
           <button
             type="button"
@@ -377,5 +460,17 @@ export function BoardView({
         )}
       </section>
     </ChromeContext>
+  );
+}
+
+function InsertionMark({ api, mark }: { api: ExcalidrawImperativeAPI; mark: ScenePoint }) {
+  const { toScreen } = useScene(api);
+  const { x, y } = toScreen(mark);
+  return (
+    <div className="insertion-layer" aria-hidden="true">
+      <span className="insertion-mark" style={{ left: x, top: y }}>
+        <Icon name="target" />
+      </span>
+    </div>
   );
 }

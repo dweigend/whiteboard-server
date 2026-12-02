@@ -12,7 +12,7 @@ curl --fail http://127.0.0.1:3000/healthz
 
 Open `http://127.0.0.1:3000` and enter the token to sign in. The health endpoint returns `{"status":"ok"}` without authentication. The container runs as the non-root `bun` user, checks `/healthz`, and has a 512 MiB memory cap. Compose publishes the port on host loopback and keeps SQLite, assets, and backups in the named volume mounted at `/data`. Rebuilding or replacing the container preserves that volume. Keep the volume when taking the stack down.
 
-Compose uses `AUTH_MODE=token` by default. It takes the token and the proxy, cookie, public URL, and webhook settings from the environment. The image sets `HOST=0.0.0.0`, `PORT=3000`, and `DATA_DIR=/data`. When customizing ports, match the container's listening port to the target port in the Compose mapping. A bind mount at `/data` must be writable by the container's `bun` user.
+Compose uses `AUTH_MODE=token` by default. It takes the token and the proxy, cookie, public URL, webhook, and transcription settings from the environment. The image sets `HOST=0.0.0.0`, `PORT=3000`, and `DATA_DIR=/data`. When customizing ports, match the container's listening port to the target port in the Compose mapping. A bind mount at `/data` must be writable by the container's `bun` user.
 
 ## Environment variables
 
@@ -33,6 +33,29 @@ These are the settings accepted by the server's [`envSchema`](../packages/shared
 | `WEB_DIST` | Optional string path to the built web app. If unset, the server serves `packages/web/dist`. | Unset |
 | `PUBLIC_BASE_URL` | Optional HTTP(S) URL without credentials, query, or fragment. Set it to the public board server URL so webhook recipients can open board and asset links. | Unset |
 | `FEEDBACK_TARGETS_JSON` | Optional JSON array of webhook targets with unique IDs. See [Push Magic Pen tasks to a webhook](#push-magic-pen-tasks-to-a-webhook). | Unset |
+| `STT_ENDPOINT_URL` | Optional full HTTP(S) URL of an OpenAI-compatible audio transcription endpoint. | Unset |
+| `STT_API_KEY` | Optional bearer token for the transcription endpoint. | Unset |
+| `STT_MODEL` | Model name sent to the endpoint. | `whisper-1` |
+| `STT_LANGUAGE` | Optional language code such as `en` or `de-DE`. Accepts two or three letters and an optional hyphenated suffix of two to eight letters or digits. | Unset |
+| `STT_TIMEOUT_MS` | Upstream timeout as an integer from `1000` to `120000` milliseconds. | `30000` |
+
+## Enable voice input
+
+AI dialogs can use speech recognition built into the browser when the browser supports it. For server transcription, copy [`.env.example`](../.env.example) to an env file outside the repository. Set `STT_ENDPOINT_URL` to the full transcription path, for example `https://speech.example.com/v1/audio/transcriptions`. Set `STT_API_KEY` if the endpoint requires a bearer token.
+
+```sh
+mkdir -p "$HOME/.config/whiteboard"
+cp -n .env.example "$HOME/.config/whiteboard/whiteboard.env"
+chmod 600 "$HOME/.config/whiteboard/whiteboard.env"
+```
+
+Edit that file (include `WHITEBOARD_API_TOKEN` there or export it in your shell for `AUTH_MODE=token`) and pass it to Compose from the repository root. Keep using the same `--env-file` option whenever you recreate the service, including in the reverse-proxy and webhook commands below. When running Bun directly, export the settings or pass `--env-file="$HOME/.config/whiteboard/whiteboard.env"` to Bun before the entry point.
+
+```sh
+docker compose --env-file "$HOME/.config/whiteboard/whiteboard.env" -f docker/docker-compose.yml up --build -d
+```
+
+The server forwards microphone recordings to the configured endpoint as a multipart POST and expects a JSON response with a `text` field. The transcription key stays on the server. Serve Whiteboard over HTTPS or loopback so browsers can grant microphone access.
 
 ## Choose an authentication mode
 

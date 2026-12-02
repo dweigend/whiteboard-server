@@ -9,6 +9,7 @@ export type Chrome = {
   armed: boolean;
   queueOpen: boolean;
   libraryOpen: boolean;
+  marking: boolean;
   pending: number;
   working: boolean;
   grid: boolean;
@@ -16,6 +17,7 @@ export type Chrome = {
   onMagicPen: () => void;
   onQueue: () => void;
   onLibrary: () => void;
+  onInsertionMark: () => void;
   onGrid: () => void;
   onTheme: () => void;
 };
@@ -55,17 +57,31 @@ export function TopRight() {
           {pending ? <span className="tool-count">{pending}</span> : <Icon name="list" />}
         </button>
       </div>
-      <button
-        type="button"
-        className="tool"
-        aria-label="Library"
-        title="Library"
-        aria-expanded={libraryOpen}
-        disabled={disabled}
-        onClick={chrome.onLibrary}
-      >
-        <Icon name="library" />
-      </button>
+      <div className="tool-group">
+        <button
+          type="button"
+          className="tool"
+          aria-label="Library"
+          title="Library"
+          aria-expanded={libraryOpen}
+          disabled={disabled}
+          onClick={chrome.onLibrary}
+        >
+          <Icon name="library" />
+        </button>
+        <button
+          type="button"
+          className="tool"
+          aria-label="Set insertion mark"
+          aria-keyshortcuts="Shift+I"
+          title="Set insertion mark (Shift+I)"
+          aria-pressed={chrome.marking}
+          disabled={disabled}
+          onClick={chrome.onInsertionMark}
+        >
+          <Icon name="target" />
+        </button>
+      </div>
     </div>
   );
 }

@@ -6,6 +6,7 @@ import {
   type CommentEvent,
   type ImportMermaidRequest,
   LIBRARY_ITEM_LIMIT,
+  type ServerCapabilities,
   WS_LIMIT,
   agentBatch,
   attachAgentInput,
@@ -53,6 +54,7 @@ import { Library } from "./library";
 import { createMcpHandler } from "./mcp";
 import { Projects } from "./projects";
 import { CommandQueue } from "./queue";
+import { type TranscribeFetch, Transcriber } from "./transcribe";
 
 type SocketData = {
   board: string;
@@ -118,13 +120,18 @@ function send(ws: Socket, text: string) {
   if (sent === 0) ws.close(1013, "Reconnect for a snapshot");
 }
 
-export function startServer(env: Record<string, string | undefined> = process.env) {
+export type ServerOptions = { transcribeFetch?: TranscribeFetch };
+
+export function startServer(
+  env: Record<string, string | undefined> = process.env,
+  options: ServerOptions = {},
+) {
   const auth = createAuth(env);
   const lock = lockDataDirectory(auth.config.DATA_DIR);
   let db: ReturnType<typeof openDatabase> | undefined;
   try {
     db = openDatabase(auth.config.DATA_DIR);
-    return serve(auth, db, () => lock.close());
+    return serve(auth, db, () => lock.close(), options);
   } catch (error) {
     try {
       db?.close();
@@ -139,8 +146,10 @@ function serve(
   auth: ReturnType<typeof createAuth>,
   db: ReturnType<typeof openDatabase>,
   releaseLock: () => void,
+  options: ServerOptions,
 ) {
   const { config } = auth;
+  const transcriber = new Transcriber(config, options.transcribeFetch);
   const projects = new Projects(db);
   const library = new Library(db);
   const comments = new Comments(db);
@@ -378,6 +387,14 @@ function serve(
     return mcp(req, (name) => {
       if (name === "attach_agent") requireAgentRegistration(identity);
     });
+  });
+
+  app.get("/api/capabilities", (c) =>
+    c.json({ transcribe: transcriber.enabled } satisfies ServerCapabilities),
+  );
+  app.post("/api/transcribe", async (c) => {
+    server.timeout(c.req.raw, Math.ceil(config.STT_TIMEOUT_MS / 1000) + 10);
+    return c.json(await transcriber.transcribe(c.req.raw, reserve));
   });
 
   app.get("/api/projects", (c) => c.json(projects.list()));

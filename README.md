@@ -1,15 +1,15 @@
 # whiteboard-server
 
-Whiteboard Server is a self-hosted Excalidraw canvas that you and your AI agents can edit together. The canvas fills the window, and edits sync across browsers and agents in real time.
+Whiteboard Server is a self-hosted, canvas-first Excalidraw app for drawing and working with agents. The canvas fills the window, and edits sync across browsers and agents in real time.
+
+Bun serves the web app and API, SQLite stores boards, and WebSockets carry live edits. The Docker Compose service has a 512 MiB memory cap. The server runs without a headless browser or embedded LLM keys. Agents connect over HTTP and can work while the board is closed. [Deployment guide](docs/DEPLOYMENT.md)
 
 ## What you can do
 
-- **Hand off part of a board with Magic Pen.** Pin an asynchronous AI task to a selection, element, point, or board. A snapshot gives the agent visual context. Discard an agent's tagged result by origin in one reversible edit.
-- **Keep references on the canvas.** Use Moodboard reference frames to mark material that agents can find in board summaries. Save reusable elements in your personal, server-backed library and insert them from any connected browser.
-- **Edit boards from an agent or script.** Connect over Streamable HTTP at `/mcp`, use the stateless CLI and MCP stdio bridge, or call the REST API. Agents can turn Mermaid diagrams into editable board elements with the server-side `import_mermaid` tool.
-- **Bring existing drawings.** The standalone MIT importer reads `.tldr` and `.tldraw` files and imports them through the server API.
-
-Run the app and API in one container with Bun, SQLite, and WebSockets. Agents connect over HTTP and can work while the browser is closed. Follow the [deployment guide](docs/DEPLOYMENT.md) to start with Docker Compose, configure authentication, connect agents, and back up your boards.
+- **Hand off part of a board with Magic Pen.** Press **Shift+M** and pin an asynchronous AI task to a selection, element, point, or board. Bind an agent session to the board. The attached agent interprets `/picture`, `/style`, `/mermaid`, and `/research` as prompt suggestions. Use `@Frame` to reference a frame. A snapshot gives the agent visual context. Discard its tagged edits by `origin` in one reversible action.
+- **Dictate a prompt or share the board.** Use the microphone in AI dialogs with an optional OpenAI-compatible transcription endpoint or the browser's speech recognition. Copy any board's link from the Boards list.
+- **Collect moodboard references.** Press **Shift+I** and click to set an Insertion Mark. Imported images are resized and placed in a grid, with their source and dominant colors recorded. The [Whiteboard Collector](extensions/browser-collector/) extension adds per-window Board Mode, a 300 ms hold-to-collect gesture, and region capture. Moodboard reference frames make collections discoverable in agent summaries, and the server-backed library keeps reusable elements available across browsers.
+- **Edit boards from an agent or script.** Connect to Streamable HTTP at `/mcp`, use the stateless CLI and MCP stdio bridge, or call the REST API. Turn Mermaid diagrams into editable board elements with `import_mermaid`, or import existing `.tldr` and `.tldraw` drawings with the standalone MIT importer.
 
 ## Mermaid imports
 
@@ -24,6 +24,7 @@ Run the app and API in one container with Bun, SQLite, and WebSockets. Agents co
 | `packages/web` | React + Vite + `@excalidraw/excalidraw` frontend with real-time sync, a minimal canvas-first interface, Magic Pen tasks for AI agents, reference frames, and a personal server-backed library | Yes |
 | `packages/cli` | Thin stateless CLI + `mcp --stdio` subcommand over the server HTTP API (never touches SQLite directly) | Yes |
 | `packages/importer-tldraw` | Standalone MIT offline parser converting official `.tldr`/`.tldraw` files via the public server API | Yes |
+| `extensions/browser-collector` | Unpacked Manifest V3 extension for collecting web images and regions | Requires an open Whiteboard tab |
 
 ## Development
 

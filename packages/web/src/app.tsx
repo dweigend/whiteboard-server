@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { getCapabilities } from "./api";
 import { BoardView } from "./board-view";
 import type { Editor, Theme } from "./canvas";
 import { outbox } from "./outbox";
@@ -6,9 +7,11 @@ import { useBoardRoute } from "./route";
 import { Sidebar } from "./sidebar";
 import { RequestError, post, request } from "./sync";
 import { Dialog, ReportContext, message, useEscape, useStored } from "./ui";
+import { ServerTranscribeContext } from "./voice";
 import { useWorkspace } from "./workspace";
 
 export function App() {
+  const [serverTranscribe, setServerTranscribe] = useState(false);
   const [locked, setLocked] = useState(false);
   const [session, setSession] = useState(0);
   const [switching, setSwitching] = useState(false);
@@ -52,6 +55,20 @@ export function App() {
   }, []);
   const [boardId, changeBoard] = useBoardRoute(leave);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: signing in can change the available capabilities
+  useEffect(() => {
+    const controller = new AbortController();
+    void getCapabilities(controller.signal).then(
+      ({ transcribe }) => {
+        if (!controller.signal.aborted) setServerTranscribe(transcribe);
+      },
+      () => {
+        if (!controller.signal.aborted) setServerTranscribe(false);
+      },
+    );
+    return () => controller.abort();
+  }, [session]);
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -93,34 +110,37 @@ export function App() {
 
   return (
     <ReportContext value={report}>
-      <main className="shell" inert={locked}>
-        <div className="board-frame" inert={switching}>
-          <BoardView
-            key={boardId}
+      <ServerTranscribeContext value={serverTranscribe}>
+        <main className="shell" inert={locked}>
+          <div className="board-frame" inert={switching}>
+            <BoardView
+              key={boardId}
+              boardId={boardId}
+              workspace={workspace.data}
+              workspaceError={workspace.error}
+              session={session}
+              locked={locked}
+              theme={theme}
+              boardsOpen={boardsOpen}
+              switching={switching}
+              onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+              onBoards={toggleBoards}
+              onCloseBoards={closeBoards}
+              onEditor={setEditor}
+              onRefresh={refreshLatest}
+              onAgent={receive}
+              onOpenDefault={() => changeBoard("default", true)}
+            />
+          </div>
+          <Sidebar
+            hidden={!boardsOpen}
+            workspace={workspace}
             boardId={boardId}
-            workspace={workspace.data}
-            workspaceError={workspace.error}
-            session={session}
-            locked={locked}
-            theme={theme}
-            boardsOpen={boardsOpen}
-            onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
-            onBoards={toggleBoards}
-            onCloseBoards={closeBoards}
-            onEditor={setEditor}
-            onRefresh={refreshLatest}
-            onAgent={receive}
-            onOpenDefault={() => changeBoard("default", true)}
+            onOpen={changeBoard}
+            onClose={closeBoards}
           />
-        </div>
-        <Sidebar
-          hidden={!boardsOpen}
-          workspace={workspace}
-          boardId={boardId}
-          onOpen={changeBoard}
-          onClose={closeBoards}
-        />
-      </main>
+        </main>
+      </ServerTranscribeContext>
       {confirmLeave && (
         <Dialog title="Leave without saving?" onClose={() => confirmLeave(false)}>
           <p>The server hasn't saved your latest changes. If you leave now, they will be lost.</p>

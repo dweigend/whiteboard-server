@@ -43,6 +43,7 @@ const server = startServer({
   PORT: "0",
   AUTH_MODE: "token",
   WHITEBOARD_API_TOKEN: token,
+  STT_ENDPOINT_URL: new URL("transcribe", receiver.url).href,
   FEEDBACK_TARGETS_JSON: JSON.stringify([
     // The Magic Pen must skip this target, because its agents expect a form.
     { id: "archive", name: "Archive", url: receiver.url.href, format: "multipart" },
@@ -290,6 +291,7 @@ try {
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     context.setDefaultTimeout(10_000);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const signIn = await context.request.post(`${origin}/api/session`, {
       headers: { Origin: origin },
       data: { token },
@@ -423,6 +425,17 @@ try {
 
     await openBoards(page);
     const link = (name: string) => sidebar(page).getByRole("link", { name });
+    const moodboardRow = sidebar(page)
+      .locator("li.row")
+      .filter({ has: page.getByRole("link", { name: "Moodboard", exact: true }) });
+    await moodboardRow.hover();
+    await moodboardRow.getByRole("button", { name: "Copy board link" }).click();
+    await moodboardRow.getByRole("button", { name: "Board link copied" }).waitFor();
+    assert.equal(
+      await page.evaluate(() => navigator.clipboard.readText()),
+      `${origin}/boards/${moodboard}`,
+    );
+    assert.equal(boardOf(page), architecture, "copying another board keeps the current board open");
     const search = sidebar(page).getByLabel("Search boards");
     await search.fill("moodbo");
     await link("Sync architecture").waitFor({ state: "hidden" });
@@ -708,6 +721,7 @@ try {
     await magicPen.click();
     await composer(page).getByText("Rectangle “Payment”").waitFor();
     assert.equal(await magicPen.getAttribute("aria-pressed"), "true");
+    await composer(page).getByRole("button", { name: "Microphone" }).waitFor();
     const prompt = page.getByLabel("Task for the AI");
     assert.ok(await prompt.evaluate((el) => document.activeElement === el));
     const composerBox = await composer(page).boundingBox();
@@ -2023,6 +2037,84 @@ try {
       "the task was saved after signing in",
     );
 
+    await switchTo(page, "Moodboard");
+    await page.locator(".excalidraw").focus();
+    await page.keyboard.press("Shift+I");
+    await page.getByText("Click canvas to set insertion mark").waitFor();
+    await page.mouse.click(400, 400);
+    await page.locator(".insertion-mark").waitFor();
+    // A solid 480 × 320 AVIF exercises the collector's transcode path.
+    const avif =
+      "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAANZtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAAA5waXRtAAAAAAABAAAAImlsb2MAAAAAREAAAQABAAAAAAD6AAEAAAAAAAAAQwAAACNpaW5mAAAAAAABAAAAFWluZmUCAAAAAAEAAGF2MDEAAAAAVmlwcnAAAAA4aXBjbwAAAAxhdjFDgUFsAAAAABRpc3BlAAAAAAAAAeAAAAFAAAAAEHBpeGkAAAAAAwwMDAAAABZpcG1hAAAAAAAAAAEAAQOBAgMAAABLbWRhdBIACgpYYjvz9jQENBuEMjMQYABBBBEAtFTLAHNrt9HshmCl2TFvaFeD8/Xn3XzEeHS2eiv/p2j3ggwqVmm7vLWedHg=";
+    const [imported, transcoded] = await page.evaluate(
+      async ({ photo, avif }) => {
+        const channel = "whiteboard-collector-v1";
+        function exchange(type: string, expected: string, payload = {}) {
+          const requestId = crypto.randomUUID();
+          return new Promise<Record<string, unknown>>((resolve, reject) => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => {
+              controller.abort();
+              reject(new Error(`No ${expected} from the collector bridge`));
+            }, 5000);
+            window.addEventListener(
+              "message",
+              (event) => {
+                const data = event.data;
+                if (
+                  event.origin !== location.origin ||
+                  event.source !== window ||
+                  data?.channel !== channel ||
+                  data.type !== expected ||
+                  data.requestId !== requestId
+                )
+                  return;
+                clearTimeout(timer);
+                controller.abort();
+                resolve(data);
+              },
+              { signal: controller.signal },
+            );
+            window.postMessage({ ...payload, channel, type, requestId }, location.origin);
+          });
+        }
+        const ready = await exchange("ping", "pong");
+        if (ready.hasInsertionMark !== true) throw new Error("Collector did not see the mark");
+        const collect = (base64: string, mimeType: string) =>
+          exchange("import-image", "import-result", {
+            bytes: Uint8Array.from(atob(base64), (byte) => byte.charCodeAt(0)),
+            mimeType,
+            maxEdge: 1600,
+            sourceUrl: "https://example.test/collector-image",
+          });
+        return [await collect(photo, "image/png"), await collect(avif, "image/avif")] as const;
+      },
+      { photo, avif },
+    );
+    const collected = (elementId: unknown) =>
+      snapshot(moodboard).then(({ elements }) => elements.find(({ id }) => id === elementId));
+    for (const result of [imported, transcoded]) {
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.boardId, moodboard);
+    }
+    const insertedImage = await until(() => collected(imported.elementId), "collector image saved");
+    const convertedImage = await until(() => collected(transcoded.elementId), "AVIF import saved");
+    assert.equal(insertedImage.type, "image");
+    assert.equal(insertedImage.width, 420);
+    assert.equal(convertedImage.type, "image");
+    assert.equal(convertedImage.width, 420);
+    const convertedAsset = await context.request.get(
+      `${origin}/api/assets/${convertedImage.fileId}`,
+    );
+    assert.equal(convertedAsset.status(), 200);
+    assert.equal(convertedAsset.headers()["content-type"], "image/webp");
+    await page.reload();
+    await connected(page);
+    await until(() => painted(page, 0xe8744f), "the imported image is painted after reload");
+    assert.deepEqual(await collected(imported.elementId), insertedImage);
+    assert.deepEqual(await collected(transcoded.elementId), convertedImage);
+    await screenshot(page, "05-desktop-collected-image");
+
     // Deleting an open board, and deleting a project that still has boards
     const viewer = await context.newPage();
     watch(viewer);
@@ -2055,7 +2147,7 @@ try {
     assert.deepEqual([...external], [], "no external requests");
     assert.deepEqual(problems, []);
     console.log(
-      "Chromium passed the minimal chrome, projects and guarded board switches, Magic Pen tasks with and without a webhook, live agent work over MCP with discard, reference frames, prompt shortcuts, agent bindings with handoffs, the personal library, and all layouts.",
+      "Chromium passed the minimal chrome, projects and guarded board switches, Magic Pen tasks with and without a webhook, live agent work over MCP with discard, reference frames, prompt shortcuts, agent bindings with handoffs, the personal library, copied board links, image collection, microphone visibility, and all layouts.",
     );
   } catch (error) {
     for (const context of browser.contexts()) {

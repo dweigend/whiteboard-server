@@ -16,6 +16,11 @@ services:
       COOKIE_SECURE:
       PUBLIC_BASE_URL:
       FEEDBACK_TARGETS_JSON:
+      STT_ENDPOINT_URL: ${STT_ENDPOINT_URL:-}
+      STT_API_KEY: ${STT_API_KEY:-}
+      STT_MODEL: ${STT_MODEL:-whisper-1}
+      STT_LANGUAGE: ${STT_LANGUAGE:-}
+      STT_TIMEOUT_MS: ${STT_TIMEOUT_MS:-30000}
     volumes:
       - whiteboard-data:/data
 volumes:

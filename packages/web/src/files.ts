@@ -2,7 +2,7 @@ import type { ExcalidrawElement, FileId } from "@excalidraw/excalidraw/element/t
 import type { BinaryFileData, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { request } from "./sync";
 
-function dataUrl(blob: Blob): Promise<BinaryFileData["dataURL"]> {
+export function dataUrl(blob: Blob): Promise<BinaryFileData["dataURL"]> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as BinaryFileData["dataURL"]);
