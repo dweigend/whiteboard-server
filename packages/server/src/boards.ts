@@ -45,7 +45,7 @@ import { compileMermaid } from "./mermaid";
 import { rootProjectId } from "./projects";
 
 const fields = `id, name, slug, revision, project_id AS projectId, description,
-  feedback_target_id AS feedbackTargetId, archived_at AS archivedAt,
+  feedback_target_id AS feedbackTargetId, agent_id AS agentId, archived_at AS archivedAt,
   created_at AS createdAt, updated_at AS updatedAt`;
 type Commit = {
   ack: Ack & Partial<Pick<AgentBatchResult, "diagnostics">>;
@@ -217,14 +217,21 @@ export class Boards {
   patch(id: string, input: z.output<typeof patchBoard>) {
     return this.db.transaction(() => {
       const old = this.getBoard(id);
+      if (input.expectedAgentId !== undefined && old.agentId !== input.expectedAgentId) {
+        throw new HttpError(409, "Board agent has changed", { currentAgentId: old.agentId });
+      }
       const {
         name = old.name,
         description = old.description,
         feedbackTargetId = old.feedbackTargetId,
+        agentId = old.agentId,
       } = input;
       const projectId =
         input.projectId === undefined ? old.projectId : (input.projectId ?? rootProjectId);
       this.checkProject(projectId);
+      if (agentId !== null && !this.db.query("SELECT 1 FROM agents WHERE id = ?").get(agentId)) {
+        throw new HttpError(400, "Agent not found");
+      }
       const now = Date.now();
       const archivedAt =
         input.archived === undefined
@@ -234,10 +241,10 @@ export class Boards {
             : null;
       this.db.run(
         `UPDATE boards SET project_id = ?, name = ?, description = ?, feedback_target_id = ?,
-        archived_at = ?, updated_at = ? WHERE id = ?`,
-        [projectId, name, description, feedbackTargetId, archivedAt, now, id],
+        agent_id = ?, archived_at = ?, updated_at = ? WHERE id = ?`,
+        [projectId, name, description, feedbackTargetId, agentId, archivedAt, now, id],
       );
-      return this.getBoard(id);
+      return { board: this.getBoard(id), agentChanged: old.agentId !== agentId };
     })();
   }
 
@@ -369,6 +376,7 @@ export class Boards {
       slug: board.slug,
       name: board.name,
       revision: board.revision,
+      agentId: board.agentId,
       elements,
       tombstones,
     };

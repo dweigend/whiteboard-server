@@ -3,7 +3,10 @@ import {
   ack,
   agentBatch,
   agentBatchResult,
+  agentSession,
   assetMetadata,
+  attachAgentInput,
+  attachAgentResult,
   boardComment,
   boardElementsPage,
   boardFilters,
@@ -14,6 +17,7 @@ import {
   createComment,
   createLibraryItem,
   createProject,
+  detachAgentOptions,
   discardOriginOptions,
   discardOriginResult,
   elementFilters,
@@ -35,6 +39,7 @@ import {
   scene,
   sha256,
   snapshotMetadata,
+  upsertAgent,
 } from "./index";
 import { mcpAccept, mcpProtocolHeader } from "./mcp";
 
@@ -161,6 +166,41 @@ export class WhiteboardClient {
 
   async deleteLibraryItem(itemId: string) {
     await this.request(`/api/library/${id.parse(itemId)}`, "DELETE");
+  }
+
+  listAgents() {
+    return this.json("/api/agents", agentSession.array());
+  }
+
+  upsertAgent(agentId: string, input: z.input<typeof upsertAgent>) {
+    return this.json(
+      `/api/agents/${id.parse(agentId)}`,
+      agentSession,
+      "PUT",
+      upsertAgent.parse(input),
+    );
+  }
+
+  async deleteAgent(agentId: string, options: { unboundOnly?: boolean } = {}) {
+    await this.request(`/api/agents/${id.parse(agentId)}${query(options)}`, "DELETE");
+  }
+
+  attachAgent(boardId: string, agentId: string, input: z.input<typeof upsertAgent>) {
+    return this.json(
+      `/api/boards/${id.parse(boardId)}/agent`,
+      attachAgentResult,
+      "PUT",
+      attachAgentInput.parse({ ...input, id: agentId }),
+    );
+  }
+
+  detachAgent(boardId: string, expectedAgentId?: string) {
+    const options = detachAgentOptions.parse({ expectedAgentId });
+    return this.json(
+      `/api/boards/${id.parse(boardId)}/agent${query(options)}`,
+      boardMetadata,
+      "DELETE",
+    );
   }
 
   listBoards(filters: z.input<typeof boardFilters> = {}) {

@@ -52,6 +52,7 @@ export const boardMetadata = z.object({
   name: z.string(),
   description,
   feedbackTargetId: id.nullable(),
+  agentId: id.nullable().default(null),
   archivedAt: timestamp.nullable(),
   createdAt: timestamp,
   updatedAt: timestamp,
@@ -68,9 +69,13 @@ export const createBoard = z
   .strict();
 export const patchBoard = createBoard
   .omit({ slug: true })
-  .extend({ archived: z.boolean().optional() })
+  .extend({
+    archived: z.boolean().optional(),
+    agentId: id.nullable().optional(),
+    expectedAgentId: id.nullable().optional(),
+  })
   .partial()
-  .refine(changed, "Provide a change");
+  .refine(({ expectedAgentId, ...update }) => changed(update), "Provide a change");
 export const boardFilters = z
   .object({
     projectId: id.optional(),
@@ -298,6 +303,7 @@ export const patchCommentInput = z
     resolved: z.boolean().optional(),
     kind: commentKind.optional(),
     status: commentStatus.optional(),
+    expectedStatus: commentStatus.optional(),
     snapshotSha256: snapshotSha256.optional(),
   })
   .strict();
@@ -342,6 +348,51 @@ export const httpUrl = z
     const url = URL.canParse(value) ? new URL(value) : undefined;
     return !!url && /^https?:\/\//i.test(value) && !url.username && !url.password;
   }, "Expected an HTTP(S) URL without credentials");
+
+const agentText = (limit: number) =>
+  z.string().trim().min(1).max(limit).refine(noInlineBase64, "Inline Base64 data is forbidden");
+const agentFields = {
+  name: agentText(120),
+  group: agentText(80).nullable(),
+  kind: agentText(40).nullable(),
+  link: httpUrl.refine(noInlineBase64, "Inline Base64 data is forbidden").nullable(),
+  ref: z.string().max(256).refine(noInlineBase64, "Inline Base64 data is forbidden").nullable(),
+  targetId: id.nullable(),
+};
+
+export const upsertAgent = z
+  .object({
+    name: agentFields.name,
+    group: agentFields.group.optional(),
+    kind: agentFields.kind.optional(),
+    link: agentFields.link.optional(),
+    ref: agentFields.ref.optional(),
+    targetId: agentFields.targetId.optional(),
+  })
+  .strict();
+export const agentSession = z.object({
+  id,
+  name: agentFields.name,
+  group: agentFields.group.default(null),
+  kind: agentFields.kind.default(null),
+  link: agentFields.link.default(null),
+  ref: agentFields.ref.default(null),
+  targetId: agentFields.targetId.default(null),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const deleteAgentQuery = z.object({ unboundOnly: booleanQuery.optional() }).strict();
+export const attachAgentInput = upsertAgent.extend({ id });
+export const attachAgentResult = z.object({ board: boardMetadata, agent: agentSession });
+export const detachAgentOptions = z.object({ expectedAgentId: id.optional() }).strict();
+export const boardAgentEvent = z.object({
+  type: z.literal("board:agent"),
+  boardId: id,
+  agentId: id.nullable(),
+  agent: agentSession.nullable(),
+});
+export type AgentSession = z.output<typeof agentSession>;
+export type BoardAgentEvent = z.output<typeof boardAgentEvent>;
 
 export const feedbackTarget = z.object({
   id,
@@ -402,6 +453,7 @@ export const sendFeedback = z
   .object({
     targetId: id.optional(),
     expectedRevision: counter.optional(),
+    expectedAgentId: id.nullable().optional(),
     note: z.string().max(8192).default(""),
     selectedIds: z
       .array(id)
@@ -439,7 +491,7 @@ export const sendFeedback = z
       }
     }
   });
-export const retryFeedback = z.object({}).strict();
+export const retryFeedback = z.object({ expectedAgentId: id.nullable().optional() }).strict();
 export const feedbackItem = z.object({
   id,
   origin: id.optional(),
@@ -471,6 +523,7 @@ export const feedbackEnvelope = z.object({
   boardName: z.string(),
   boardUrl: httpUrl.nullable(),
   boardRevision: counter,
+  agent: z.object({ id, name: z.string(), ref: z.string().nullable() }).nullable().default(null),
   note: z.string(),
   selectedIds: z.array(id),
   selectionBounds: selectionBounds.nullable().optional(),

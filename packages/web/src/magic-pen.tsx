@@ -1,11 +1,13 @@
 import { viewportCoordsToSceneCoords } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
-import { type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
-import { PROMPT_LIMIT } from "./dispatch";
+import type { AgentSession } from "@whiteboard/shared";
+import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { Monogram } from "./agents";
 import { Floating, useScene } from "./floating";
 import { Icon } from "./icons";
+import { PromptField } from "./prompt";
 import { type Target, elementAt, targetBounds, targetLabel } from "./scene";
-import { IconButton, useDraft, useEscape } from "./ui";
+import { useDraft, useEscape } from "./ui";
 
 /** How close to a line a click has to be, in pixels. */
 const TOLERANCE = 10;
@@ -130,82 +132,17 @@ export function Placement({
   );
 }
 
-/** Sends on Enter. Shift+Enter starts a new line. */
-export function PromptField({
-  value,
-  label,
-  placeholder,
-  submitLabel,
-  autoFocus = false,
-  disabled = false,
-  onChange,
-  onSubmit,
-}: {
-  value: string;
-  label: string;
-  placeholder: string;
-  submitLabel: string;
-  autoFocus?: boolean;
-  disabled?: boolean;
-  onChange: (value: string) => void;
-  onSubmit: (body: string) => void;
-}) {
-  const input = useRef<HTMLTextAreaElement>(null);
-  const body = value.trim();
-
-  useEffect(() => {
-    if (autoFocus) input.current?.focus({ preventScroll: true });
-  }, [autoFocus]);
-
-  function submit() {
-    if (body && !disabled) onSubmit(body);
-  }
-
-  function onKeyDown(event: KeyboardEvent) {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
-    event.preventDefault();
-    submit();
-  }
-
-  return (
-    <form
-      className="prompt"
-      onSubmit={(event) => {
-        event.preventDefault();
-        submit();
-      }}
-    >
-      <textarea
-        ref={input}
-        value={value}
-        rows={1}
-        maxLength={PROMPT_LIMIT}
-        aria-label={label}
-        placeholder={placeholder}
-        onChange={(event) => onChange(event.target.value)}
-        onKeyDown={onKeyDown}
-      />
-      <IconButton
-        type="submit"
-        className="prompt-send"
-        icon="send"
-        label={submitLabel}
-        title={`${submitLabel} — Enter`}
-        disabled={!body || disabled}
-      />
-    </form>
-  );
-}
-
 export function Composer({
   api,
   boardId,
+  agent,
   target,
   onSubmit,
   onClose,
 }: {
   api: ExcalidrawImperativeAPI;
   boardId: string;
+  agent: AgentSession | undefined;
   target: Target;
   onSubmit: (body: string) => void;
   onClose: () => void;
@@ -219,12 +156,14 @@ export function Composer({
       className="composer"
       target={targetBounds(elements, target)}
       pin={target.type === "point"}
+      badge={agent && <Monogram agent={agent} label={agent.name} />}
       title="Ask AI"
       hint={targetLabel(elements, target)}
       onClose={onClose}
     >
       <PromptField
         autoFocus
+        api={api}
         value={body}
         label="Task for the AI"
         placeholder="What should change here?"

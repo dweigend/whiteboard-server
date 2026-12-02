@@ -233,6 +233,14 @@ export function referenceOf(el: NonDeletedExcalidrawElement | undefined) {
   return referenceFrameMeta.safeParse(el.customData?.whiteboard?.ref).data;
 }
 
+/** What a prompt can mention: every frame, with its reference if it has one. */
+export const mentionFrames = (elements: Elements) =>
+  elements.flatMap((el) =>
+    el.type === "frame" || el.type === "magicframe"
+      ? [{ name: el.name, reference: referenceOf(el) }]
+      : [],
+  );
+
 export function setReference(
   api: ExcalidrawImperativeAPI,
   frameId: string,

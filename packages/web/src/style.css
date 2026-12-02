@@ -275,7 +275,7 @@ body {
   padding: 0;
   color: var(--ink-soft);
 
-  &:hover:enabled {
+  &:is(:enabled, a):hover {
     background: var(--surface-mid);
     color: var(--ink);
   }
@@ -1116,6 +1116,67 @@ kbd {
   min-height: 56px;
 }
 
+/* Below the prompt, in its card, so the list never covers the text. */
+.suggestions {
+  --row: 32px;
+  flex: none;
+  max-height: calc(5 * var(--row));
+  margin: -2px 8px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  outline: 0 !important;
+}
+
+.suggestion {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--row);
+  padding: 0 8px;
+  border-radius: 6px;
+  outline: 0 !important;
+  cursor: pointer;
+
+  & .icon {
+    width: 16px;
+    height: 16px;
+    color: var(--ink-soft);
+  }
+
+  &[aria-selected="true"] {
+    background: var(--accent-light);
+    color: var(--accent-dark);
+
+    & :is(.icon, .hint) {
+      color: inherit;
+    }
+  }
+
+  & .hint {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  & .tag {
+    margin-left: auto;
+    text-transform: capitalize;
+  }
+}
+
+.suggestion-label {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  &:has(+ .hint) {
+    flex: none;
+  }
+}
+
 .prompt-send:enabled,
 .prompt-send:hover:enabled {
   background: var(--accent);
@@ -1275,7 +1336,194 @@ kbd {
   }
 }
 
+/* Agents */
+
+.monogram {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--surface-mid);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+
+  & .icon {
+    width: 16px;
+    height: 16px;
+  }
+
+  &[style] {
+    background: oklch(48% 0.13 var(--hue));
+    color: #fff;
+  }
+
+  .floating-header & {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    font-size: 11px;
+  }
+}
+
+:root[data-theme="dark"] .monogram[style] {
+  background: oklch(80% 0.1 var(--hue));
+  color: #1b1b1f;
+}
+
+.agent-row {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  margin: 2px 8px 6px;
+  padding: 0 8px 0 6px;
+  border-radius: var(--radius);
+  background: var(--surface-low);
+
+  &:has(.agent-toggle:enabled:hover, .agent-toggle[aria-expanded="true"]) {
+    background: var(--surface-mid);
+  }
+
+  & > .icon {
+    width: 16px;
+    color: var(--ink-soft);
+    rotate: 90deg;
+    transition: rotate 160ms var(--ease);
+  }
+
+  &:has([aria-expanded="true"]) > .icon {
+    rotate: -90deg;
+  }
+
+  /* These stay above the toggle, which covers the whole row. */
+  & > :is(a, button.agent-work) {
+    z-index: 1;
+  }
+
+  & a {
+    width: 28px;
+    min-height: 28px;
+
+    & .icon {
+      width: 16px;
+      height: 16px;
+    }
+  }
+}
+
+.agent-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+
+  &::after {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius);
+    content: "";
+  }
+
+  &:focus-visible {
+    outline: 0;
+
+    &::after {
+      outline: 2px solid var(--accent);
+    }
+  }
+
+  &:disabled {
+    color: var(--ink-soft);
+    cursor: default;
+  }
+}
+
+.agent-name {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.agent-toggle, .task) .tag {
+  overflow: hidden;
+  flex: 0 1 auto;
+  max-width: 96px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-row .tag {
+  background: var(--surface);
+}
+
+/* The button to try again needs the space. The tooltip still has the group. */
+.agent-row:has(button.agent-work) .tag {
+  display: none;
+}
+
+.agent-work {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+
+  &[data-status="working"] {
+    color: var(--accent-dark);
+
+    &::before {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      animation: breathe 2.4s ease-in-out infinite;
+      content: "";
+    }
+  }
+
+  &[data-status="unreached"] {
+    min-height: 28px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--danger);
+    font-weight: 500;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--danger-light);
+    }
+
+    & .icon {
+      width: 14px;
+      height: 14px;
+    }
+  }
+}
+
 /* Queue */
+
+.queue {
+  width: min(360px, calc(100% - 24px));
+}
 
 .queue .floating-scroll {
   max-height: 360px;
@@ -1314,6 +1562,12 @@ kbd {
 
   & .hint {
     flex: none;
+
+    & .icon {
+      width: 18px;
+      height: 18px;
+      color: var(--accent);
+    }
   }
 }
 
@@ -1733,6 +1987,23 @@ kbd {
   .library-caption > .icon-button {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .suggestions {
+    --row: 44px;
+  }
+
+  .agent-row {
+    min-height: 44px;
+
+    & a {
+      min-width: 44px;
+      min-height: 44px;
+    }
+
+    & button.agent-work {
+      min-height: 44px;
+    }
   }
 
   .segments label > span {

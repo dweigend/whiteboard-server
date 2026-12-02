@@ -81,26 +81,31 @@ export function Floating({
   api,
   target,
   pin = false,
+  badge,
   title,
   hint,
   className = "",
   onClose,
+  onEscape = onClose,
   children,
 }: {
   api: ExcalidrawImperativeAPI;
   target: Bounds | undefined;
   /** The target is a point with a pin on it. */
   pin?: boolean;
+  badge?: ReactNode;
   title: ReactNode;
   hint?: ReactNode;
   className?: string;
   onClose: () => void;
+  /** Escape closes the card, unless something inside has to close first. */
+  onEscape?: () => void;
   children: ReactNode;
 }) {
   const { toScreen, zoom } = useScene(api);
   const card = useRef<HTMLElement>(null);
   const titleId = useId();
-  useEscape(true, onClose);
+  useEscape(true, onEscape);
   const [, resized] = useReducer((count: number) => count + 1, 0);
   const [position, setPosition] = useState({ left: 0, top: 0 });
 
@@ -159,6 +164,7 @@ export function Floating({
       style={{ transform: `translate(${position.left}px, ${position.top}px)` }}
     >
       <header className="floating-header">
+        {badge}
         <h2 id={titleId}>{title}</h2>
         {hint && <span className="hint">{hint}</span>}
         <IconButton icon="close" label="Close" onClick={onClose} />

@@ -1,18 +1,23 @@
 import { join } from "node:path";
 import {
+  type AgentSession,
   BROADCAST_LIMIT,
+  type BoardAgentEvent,
   type CommentEvent,
   type ImportMermaidRequest,
   LIBRARY_ITEM_LIMIT,
   WS_LIMIT,
   agentBatch,
+  attachAgentInput,
   browserBatch,
   counter,
   createBoard,
   createComment,
   createLibraryItem,
   createProject,
+  deleteAgentQuery,
   deleteProjectQuery,
+  detachAgentOptions,
   type discardOriginOptions,
   discardOriginQuery,
   id,
@@ -29,10 +34,12 @@ import {
   retryFeedback,
   sessionRequest,
   sha256,
+  upsertAgent,
 } from "@whiteboard/shared";
 import type { ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { ZodError, type ZodType } from "zod";
+import { Agents } from "./agents";
 import { Assets } from "./assets";
 import { createAuth } from "./auth";
 import { Boards } from "./boards";
@@ -56,6 +63,13 @@ type SocketData = {
 };
 type Socket = ServerWebSocket<SocketData>;
 type Bindings = { peer?: string };
+type Identity = ReturnType<ReturnType<typeof createAuth>["authenticate"]>["identity"];
+
+function requireAgentRegistration(identity: Identity) {
+  if (identity === "browser") {
+    throw new HttpError(403, "Bearer token is required for agent registration");
+  }
+}
 
 const bufferedLimit = 4 * 1024 * 1024;
 const csp =
@@ -132,18 +146,21 @@ function serve(
   const comments = new Comments(db);
   const boards = new Boards(db, comments);
   const assets = new Assets(db, config.DATA_DIR);
+  const targets = config.FEEDBACK_TARGETS_JSON ?? [];
+  const agents = new Agents(db, boards, targets);
   const feedback = new Feedback(
     db,
     boards,
     comments,
     assets,
-    config.FEEDBACK_TARGETS_JSON ?? [],
+    agents,
+    targets,
     config.PUBLIC_BASE_URL,
   );
   const queue = new CommandQueue();
   const dispatches = new Set<ReturnType<Feedback["dispatch"]>>();
   const sockets = new Map<string, Set<Socket>>();
-  const app = new Hono<{ Bindings: Bindings }>();
+  const app = new Hono<{ Bindings: Bindings; Variables: { identity: Identity } }>();
   const reserve = (bytes: number) => queue.reserve(bytes);
 
   const syncMessage = (revision: number, batchId?: string) =>
@@ -162,9 +179,13 @@ function serve(
     }
   }
 
-  function broadcastComment(event: CommentEvent) {
+  function broadcastBoardEvent(event: CommentEvent | BoardAgentEvent) {
     const message = JSON.stringify(event);
     for (const ws of sockets.get(event.boardId) ?? []) send(ws, message);
+  }
+
+  function publishAgent(boardId: string, agent: AgentSession | null) {
+    broadcastBoardEvent({ type: "board:agent", boardId, agentId: agent?.id ?? null, agent });
   }
 
   function publishCommit(board: string, result: ReturnType<Boards["browser"]>, sender?: Socket) {
@@ -184,7 +205,7 @@ function serve(
       }
     }
     for (const comment of result.updatedComments) {
-      broadcastComment({ type: "comment:updated", boardId: board, comment });
+      broadcastBoardEvent({ type: "comment:updated", boardId: board, comment });
     }
     return ack;
   }
@@ -214,6 +235,25 @@ function serve(
     return boards.create(input);
   }
 
+  function attachAgent(
+    boardId: string,
+    { id, ...input }: ReturnType<typeof attachAgentInput.parse>,
+  ) {
+    return queue.run(boardId, () => {
+      const { board, agent, affectedBoardIds } = agents.attach(boardId, id, input);
+      for (const affected of affectedBoardIds) publishAgent(affected, agent);
+      return { board, agent };
+    });
+  }
+
+  function detachAgent(boardId: string, expectedAgentId?: string) {
+    return queue.run(boardId, () => {
+      const result = agents.detach(boardId, expectedAgentId);
+      if (result.changed) publishAgent(boardId, null);
+      return result;
+    });
+  }
+
   function listComments(board: string, filters: ReturnType<typeof listCommentsQuery.parse>) {
     boards.getBoard(board);
     return comments.list(board, filters);
@@ -223,9 +263,9 @@ function serve(
     return queue.run(board, () => {
       boards.getBoard(board);
       const { comment, created, reopened } = comments.create(board, input);
-      if (created) broadcastComment({ type: "comment:created", boardId: board, comment });
+      if (created) broadcastBoardEvent({ type: "comment:created", boardId: board, comment });
       if (reopened)
-        broadcastComment({ type: "comment:updated", boardId: board, comment: reopened });
+        broadcastBoardEvent({ type: "comment:updated", boardId: board, comment: reopened });
       return comment;
     });
   }
@@ -238,7 +278,7 @@ function serve(
     return queue.run(board, () => {
       const { comment, updated } = comments.patch(board, commentId, input);
       for (const entry of updated) {
-        broadcastComment({ type: "comment:updated", boardId: board, comment: entry });
+        broadcastBoardEvent({ type: "comment:updated", boardId: board, comment: entry });
       }
       return comment;
     });
@@ -247,7 +287,7 @@ function serve(
   function deleteComment(board: string, commentId: string) {
     return queue.run(board, () => {
       const comment = comments.remove(board, commentId);
-      broadcastComment({ type: "comment:deleted", boardId: board, comment });
+      broadcastBoardEvent({ type: "comment:deleted", boardId: board, comment });
     });
   }
 
@@ -257,6 +297,9 @@ function serve(
       create_project: (input) => projects.create(input),
       list_boards: (filters) => ({ boards: boards.list(filters) }),
       list_library: (filters) => library.list(filters),
+      list_agents: () => ({ agents: agents.list() }),
+      attach_agent: ({ boardId, ...input }) => attachAgent(boardId, input),
+      detach_agent: ({ boardId, expectedAgentId }) => detachAgent(boardId, expectedAgentId),
       create_board: addBoard,
       get_board_summary: ({ boardId }) => boards.summary(boardId),
       get_board_elements: ({ boardId, ...filters }) => boards.elements(boardId, filters),
@@ -317,6 +360,7 @@ function serve(
     const req = c.req.raw;
     const peer = c.env.peer;
     const { identity } = auth.authenticate(req, peer);
+    c.set("identity", identity);
     if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
       auth.checkMutationOrigin(req, peer, identity === "browser");
     }
@@ -331,7 +375,9 @@ function serve(
     if (identity === "browser" && req.method === "POST" && !req.headers.has("origin")) {
       auth.checkOrigin(req, peer);
     }
-    return mcp(req);
+    return mcp(req, (name) => {
+      if (name === "attach_agent") requireAgentRegistration(identity);
+    });
   });
 
   app.get("/api/projects", (c) => c.json(projects.list()));
@@ -377,6 +423,28 @@ function serve(
     return c.body(null, 204);
   });
 
+  app.get("/api/agents", (c) => c.json(agents.list()));
+  app.put("/api/agents/:id", (c) => {
+    requireAgentRegistration(c.get("identity"));
+    const agentId = parse(id, c.req.param("id"));
+    return withJson(
+      c.req.raw,
+      (body) => {
+        const { agent, affectedBoardIds } = agents.upsert(agentId, parse(upsertAgent, body));
+        for (const boardId of affectedBoardIds) publishAgent(boardId, agent);
+        return c.json(agent);
+      },
+      reserve,
+    );
+  });
+  app.delete("/api/agents/:id", (c) => {
+    requireAgentRegistration(c.get("identity"));
+    const options = parse(deleteAgentQuery, c.req.query());
+    const { affectedBoardIds } = agents.delete(parse(id, c.req.param("id")), options);
+    for (const boardId of affectedBoardIds) publishAgent(boardId, null);
+    return c.body(null, 204);
+  });
+
   app.get("/api/boards", (c) => c.json(boards.list(parse(listBoardsQuery, c.req.query()))));
   app.post("/api/boards", (c) =>
     withJson(c.req.raw, (body) => c.json(addBoard(parse(createBoard, body)), 201), reserve),
@@ -388,11 +456,33 @@ function serve(
         const board = parse(id, c.req.param("id"));
         const input = parse(patchBoard, body);
         if (input.feedbackTargetId) feedback.target(input.feedbackTargetId);
-        return c.json(await queue.run(board, () => boards.patch(board, input)));
+        return c.json(
+          await queue.run(board, () => {
+            const { board: updated, agentChanged } = boards.patch(board, input);
+            if (agentChanged) {
+              publishAgent(board, updated.agentId ? agents.get(updated.agentId) : null);
+            }
+            return updated;
+          }),
+        );
       },
       reserve,
     ),
   );
+  app.put("/api/boards/:id/agent", (c) => {
+    requireAgentRegistration(c.get("identity"));
+    const boardId = parse(id, c.req.param("id"));
+    return withJson(
+      c.req.raw,
+      async (body) => c.json(await attachAgent(boardId, parse(attachAgentInput, body))),
+      reserve,
+    );
+  });
+  app.delete("/api/boards/:id/agent", async (c) => {
+    const { expectedAgentId } = parse(detachAgentOptions, c.req.query());
+    const { board } = await detachAgent(parse(id, c.req.param("id")), expectedAgentId);
+    return c.json(board);
+  });
   app.delete("/api/boards/:id", async (c) => {
     const board = parse(id, c.req.param("id"));
     await queue.run(board, () => {
@@ -458,10 +548,10 @@ function serve(
   app.post("/api/boards/:id/feedback/:deliveryId/retry", async (c) => {
     const board = parse(id, c.req.param("id"));
     const delivery = parse(id, c.req.param("deliveryId"));
-    if (c.req.raw.body) {
-      await withJson(c.req.raw, (body) => parse(retryFeedback, body), reserve, 1024);
-    }
-    const stored = await queue.run(board, () => feedback.retry(board, delivery));
+    const input = c.req.raw.body
+      ? await withJson(c.req.raw, (body) => parse(retryFeedback, body), reserve, 1024)
+      : {};
+    const stored = await queue.run(board, () => feedback.retry(board, delivery, input));
     const receipt = await dispatch(c.req.raw, stored);
     return c.json(receipt, receipt.status === "delivered" ? 200 : 502);
   });

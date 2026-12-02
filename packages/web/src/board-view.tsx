@@ -1,6 +1,6 @@
-import type { BoardComment } from "@whiteboard/shared";
+import type { AgentSession, BoardAgentEvent, BoardComment } from "@whiteboard/shared";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { listComments } from "./api";
+import { listComments, updateBoard } from "./api";
 import { Canvas, type CanvasHandlers, type Editor, type Theme, type View } from "./canvas";
 import { type Chrome, ChromeContext } from "./chrome";
 import { CommentFeed, groupPins, isPending } from "./comments";
@@ -9,7 +9,7 @@ import { focusCanvas } from "./floating";
 import { Icon } from "./icons";
 import { LibraryPanel } from "./library-panel";
 import { Composer, Placement, useMagicPenShortcut } from "./magic-pen";
-import { type TaskContext, outbox, submitTask } from "./outbox";
+import { type TaskContext, handOff, outbox, submitTask } from "./outbox";
 import { DraftCard, PinCard } from "./pin-card";
 import { Pins } from "./pins";
 import { Queue } from "./queue";
@@ -31,6 +31,7 @@ type Open =
 export function BoardView({
   boardId,
   workspace,
+  workspaceError,
   session,
   locked,
   theme,
@@ -39,11 +40,13 @@ export function BoardView({
   onBoards,
   onCloseBoards,
   onEditor,
-  onMissing,
+  onRefresh,
+  onAgent,
   onOpenDefault,
 }: {
   boardId: string;
   workspace: Workspace | undefined;
+  workspaceError: string;
   session: number;
   locked: boolean;
   theme: Theme;
@@ -52,8 +55,9 @@ export function BoardView({
   onBoards: () => void;
   onCloseBoards: () => void;
   onEditor: (editor: Editor | undefined) => void;
-  /** Must be stable, like `onEditor`, because both belong to the sync handlers. */
-  onMissing: () => void;
+  /** Must be stable, like `onEditor` and `onAgent`, because they belong to the sync handlers. */
+  onRefresh: () => Promise<void>;
+  onAgent: (event: BoardAgentEvent) => void;
   onOpenDefault: () => void;
 }) {
   const report = useReport();
@@ -99,14 +103,16 @@ export function BoardView({
       ready: () => setReady(true),
       missing() {
         setMissing(true);
-        onMissing();
+        void onRefresh();
       },
       connected() {
         setConnectionError("");
-        // Comment events sent while the socket was closed are not replayed.
+        // Comment and agent events sent while the socket was closed are not replayed.
         void loadComments();
+        void onRefresh();
       },
       comment: (event) => feed.receive(event),
+      agent: onAgent,
       connectionError(error) {
         if (error instanceof RequestError && error.status === 401) {
           setConnectionError("");
@@ -118,7 +124,7 @@ export function BoardView({
       editError: (error) => setEditError(message(error)),
       clearEditError: () => setEditError(""),
     }),
-    [feed, loadComments, onEditor, onMissing, report],
+    [feed, loadComments, onAgent, onEditor, onRefresh, report],
   );
 
   const pins = useMemo(() => comments && groupPins(comments), [comments]);
@@ -127,6 +133,7 @@ export function BoardView({
     [allDrafts, boardId],
   );
   const board = workspace?.boards.find(({ id }) => id === boardId);
+  const agent = workspace?.agents.find(({ id }) => id === board?.agentId);
   const name = board?.name ?? (missing ? "Board not found" : "Whiteboard");
   useEffect(() => {
     document.title = name === "Whiteboard" ? name : `${name} – Whiteboard`;
@@ -137,6 +144,7 @@ export function BoardView({
     boardId,
     board,
     targets: workspace?.targets,
+    agents: workspace?.agents,
     editor,
     report,
     onCreated: (comment) => feed.receive({ type: "comment:created", boardId, comment }),
@@ -179,6 +187,16 @@ export function BoardView({
   function submit(body: string, target: Target) {
     if (context) submitTask(context, body, target);
     close();
+  }
+
+  async function assign(next: AgentSession | null) {
+    if (!context) return;
+    const tasks = pins ?? groupPins(await listComments(boardId));
+    await updateBoard(boardId, { agentId: next?.id ?? null });
+    // The server names the agent of the board in the envelope, so this comes second.
+    if (next) void handOff(context, next, tasks);
+    // Live events can be older or newer than this response, so load the current state.
+    await onRefresh();
   }
 
   const frameId = view.selectedIds.length === 1 ? view.selectedIds[0] : undefined;
@@ -253,6 +271,7 @@ export function BoardView({
             drafts={drafts}
             dispatches={dispatches}
             sending={sending}
+            agentId={board?.agentId}
             active={openId}
             composing={
               open?.type === "composer"
@@ -295,6 +314,7 @@ export function BoardView({
               <Composer
                 api={editor.api}
                 boardId={boardId}
+                agent={agent}
                 target={open.target}
                 onSubmit={(body) => submit(body, open.target)}
                 onClose={close}
@@ -302,11 +322,13 @@ export function BoardView({
             )}
             {open?.type === "queue" && (
               <Queue
-                api={editor.api}
-                boardId={boardId}
+                context={context}
                 pins={pins}
                 drafts={drafts}
+                dispatches={dispatches}
+                sending={sending}
                 error={commentsError}
+                workspaceError={workspaceError}
                 hideDone={hideDone}
                 onHideDone={setHideDone}
                 onSelect={(id) => {
@@ -316,6 +338,8 @@ export function BoardView({
                 }}
                 onAsk={(body) => submit(body, { type: "board" })}
                 onReload={loadComments}
+                onAssign={assign}
+                onRefresh={onRefresh}
                 onClose={close}
               />
             )}

@@ -27,6 +27,10 @@ const usage = `Usage: whiteboard [--url URL] [--token TOKEN] <command>
   boards snapshots <boardId>
   boards restore <boardId> <snapshotId> --json <input>
   boards discard-origin <boardId> <origin> [--expected-revision REVISION]
+  agents list
+  agents attach <boardId> --id <id> --name <name> [--group G] [--kind K] [--link URL] [--ref REF] [--target-id TID]
+  agents detach <boardId> [--expected-agent-id ID]
+  agents delete <id>
   mermaid <boardId> [--file path | --source text] [--x N] [--y N] [--origin ID] [--frame-title TITLE]
   comments list <boardId> [--resolved true|false] [--kind note|ai_task] [--status open|working|done|failed]
   comments add <boardId> --json <input>
@@ -48,6 +52,13 @@ const options = {
   resolved: { type: "string" },
   kind: { type: "string" },
   status: { type: "string" },
+  id: { type: "string" },
+  name: { type: "string" },
+  group: { type: "string" },
+  link: { type: "string" },
+  ref: { type: "string" },
+  "target-id": { type: "string" },
+  "expected-agent-id": { type: "string" },
   "expected-revision": { type: "string" },
   file: { type: "string" },
   source: { type: "string" },
@@ -120,7 +131,7 @@ async function run(args: string[]) {
     if (positionals.length !== count) throw new Error("Incorrect number of arguments");
   }
 
-  function required(option: "json" | "out") {
+  function required(option: "id" | "name" | "json" | "out") {
     const value = values[option];
     if (!value) throw new Error(`--${option} is required`);
     return value;
@@ -199,6 +210,26 @@ async function run(args: string[]) {
           expectedRevision: values["expected-revision"],
         }),
       );
+    case "agents list":
+      validate(2);
+      return client.listAgents();
+    case "agents attach":
+      validate(3, "id", "name", "group", "kind", "link", "ref", "target-id");
+      return client.attachAgent(first, required("id"), {
+        name: required("name"),
+        group: values.group,
+        kind: values.kind,
+        link: values.link,
+        ref: values.ref,
+        targetId: values["target-id"],
+      });
+    case "agents detach":
+      validate(3, "expected-agent-id");
+      return client.detachAgent(first, values["expected-agent-id"]);
+    case "agents delete":
+      validate(3);
+      await client.deleteAgent(first);
+      return { deleted: true };
     case "comments list":
       validate(3, "resolved", "kind", "status");
       return client.listComments(

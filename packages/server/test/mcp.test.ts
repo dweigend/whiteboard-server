@@ -651,3 +651,169 @@ test("CLI imports Mermaid from both inline source and a file", async () => {
   await writeFile(file, "classDiagram\nclass Animal\nclass Dog\nAnimal <|-- Dog");
   expect(await run(["--file", file])).toMatchObject({ diagramType: "classDiagram", revision: 2 });
 });
+
+test("MCP binds agent sessions atomically and guards detach and task claims", async () => {
+  const { client, url, endpoint } = await fixture();
+  const { rpc, callTool: call } = await connect(client);
+  const boardId = "default";
+  const agent = {
+    id: "worker",
+    name: "Sketch worker",
+    group: "Drawing",
+    kind: "worker",
+    ref: "room-2",
+  };
+  const session = await fetch(`${url}/api/session`, {
+    method: "POST",
+    headers: { Origin: url, "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  const cookie = session.headers.get("set-cookie")?.split(";", 1)[0];
+  expect(cookie).toBeDefined();
+  const rejected = await fetch(endpoint, {
+    method: "POST",
+    headers: { Origin: url, Cookie: cookie ?? "", "Content-Type": "application/json" },
+    body: request("tools/call", "browser-attach", {
+      name: "attach_agent",
+      arguments: { boardId, ...agent },
+    }),
+  });
+  expect(result(await rejected.json(), "browser-attach")).toMatchObject({
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          status: 403,
+          error: "Bearer token is required for agent registration",
+        }),
+      },
+    ],
+  });
+  expect(await call("list_agents", {})).toEqual({ agents: [] });
+  expect(
+    await rpc("tools/call", {
+      name: "attach_agent",
+      arguments: { boardId: "missing", ...agent },
+    }),
+  ).toMatchObject({ isError: true });
+  expect(await client.listAgents()).toEqual([]);
+  expect(await call("attach_agent", { boardId, ...agent })).toMatchObject({
+    board: { id: boardId, agentId: agent.id },
+    agent,
+  });
+  expect(await call("list_agents", {})).toMatchObject({ agents: [agent] });
+  expect((await client.getBoard(boardId)).agentId).toBe(agent.id);
+  expect(
+    await rpc("tools/call", {
+      name: "detach_agent",
+      arguments: { boardId, expectedAgentId: "previous" },
+    }),
+  ).toMatchObject({
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          status: 409,
+          error: "Board agent has changed",
+          currentAgentId: agent.id,
+        }),
+      },
+    ],
+  });
+  expect((await client.getBoard(boardId)).agentId).toBe(agent.id);
+  expect(await call("detach_agent", { boardId, expectedAgentId: agent.id })).toMatchObject({
+    board: { id: boardId, agentId: null },
+  });
+  expect(await call("list_agents", {})).toMatchObject({ agents: [agent] });
+
+  const task = await client.addComment(boardId, { kind: "ai_task", body: "Trace" });
+  expect(
+    await call("update_comment", {
+      boardId,
+      commentId: task.id,
+      status: "working",
+      expectedStatus: "open",
+    }),
+  ).toMatchObject({ status: "working" });
+  expect(
+    await rpc("tools/call", {
+      name: "update_comment",
+      arguments: { boardId, commentId: task.id, status: "working", expectedStatus: "open" },
+    }),
+  ).toMatchObject({
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          status: 409,
+          error: "Comment status has changed",
+          currentStatus: "working",
+        }),
+      },
+    ],
+  });
+});
+
+test("CLI attaches, lists, detaches and deletes agent sessions through HTTP", async () => {
+  const { client, url } = await fixture({
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "tasks", url: "https://agent.example/tasks" }]),
+  });
+  const boardId = "default";
+  const agent = {
+    id: "artist",
+    name: "Artist",
+    group: "Studio",
+    kind: "worker",
+    ref: "room-3",
+    link: "https://agent.example/session",
+    targetId: "tasks",
+  };
+  const existing = await client.upsertAgent(agent.id, { name: "First name" });
+  expect(
+    await cli(
+      url,
+      "agents",
+      "attach",
+      boardId,
+      "--id",
+      agent.id,
+      "--name",
+      agent.name,
+      "--group",
+      agent.group,
+      "--kind",
+      agent.kind,
+      "--ref",
+      agent.ref,
+      "--link",
+      agent.link,
+      "--target-id",
+      agent.targetId,
+    ),
+  ).toMatchObject({
+    agent: { ...agent, createdAt: existing.createdAt },
+    board: { agentId: agent.id },
+  });
+  expect(await cli(url, "agents", "list")).toMatchObject([agent]);
+  const wrongDetach = cliProcess(url, [
+    "agents",
+    "detach",
+    boardId,
+    "--expected-agent-id",
+    "other",
+  ]);
+  expect(await new Response(wrongDetach.stderr).text()).toContain(
+    "HTTP 409: Board agent has changed",
+  );
+  expect(await wrongDetach.exited).toBe(1);
+  expect(
+    await cli(url, "agents", "detach", boardId, "--expected-agent-id", agent.id),
+  ).toMatchObject({
+    agentId: null,
+  });
+  expect(await cli(url, "agents", "delete", agent.id)).toEqual({ deleted: true });
+  expect(await cli(url, "agents", "list")).toEqual([]);
+});

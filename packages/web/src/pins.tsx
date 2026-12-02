@@ -1,6 +1,6 @@
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { Pin } from "./comments";
-import type { Dispatch } from "./dispatch";
+import { type Dispatch, canRetry } from "./dispatch";
 import { useScene } from "./floating";
 import { Icon, type IconName } from "./icons";
 import type { Draft } from "./outbox";
@@ -21,9 +21,6 @@ export const pinIcon = ({ kind, status }: Pick<Pin, "kind" | "status">): IconNam
 export const pinStatus = ({ kind, status }: Pick<Pin, "kind" | "status">) =>
   kind === "note" ? (status === "done" ? "Resolved" : "Note") : statuses[status].label;
 
-export const needsRetry = (dispatch: Dispatch | undefined) =>
-  dispatch?.state === "failed" || dispatch?.state === "unsent" || dispatch?.state === "unconfirmed";
-
 /** Everything that marks a place on the board: tasks, notes, drafts and reference frames. */
 export function Pins({
   api,
@@ -31,6 +28,7 @@ export function Pins({
   drafts,
   dispatches,
   sending,
+  agentId,
   active,
   composing,
   onSelect,
@@ -40,6 +38,8 @@ export function Pins({
   drafts: readonly Draft[];
   dispatches: Readonly<Record<string, Dispatch>>;
   sending: ReadonlySet<string>;
+  /** The agent of the board. Undefined while the board loads. */
+  agentId: string | null | undefined;
   active: string | undefined;
   /** Where the pin of the task that is being written will be. */
   composing: Point | undefined;
@@ -78,7 +78,7 @@ export function Pins({
         const point = anchorPoint(elements, pin);
         if (!point) return null;
         const retry = [pin, ...pin.replies].some(
-          ({ id }) => needsRetry(dispatches[id]) && !sending.has(id),
+          ({ id }) => canRetry(dispatches[id], agentId) && !sending.has(id),
         );
         return (
           <button

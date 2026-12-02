@@ -153,6 +153,14 @@ const migrations = [
   CREATE UNIQUE INDEX board_comment_idempotency ON board_comments(board_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
   `,
+  `
+  CREATE TABLE agents (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, group_name TEXT, kind TEXT, link TEXT, ref TEXT,
+    target_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  ALTER TABLE boards ADD COLUMN agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL;
+  CREATE INDEX boards_agent ON boards(agent_id) WHERE agent_id IS NOT NULL;
+  `,
 ];
 
 export function lockDataDirectory(directory: string) {

@@ -1,5 +1,6 @@
 import {
   type Ack,
+  type BoardAgentEvent,
   type BrowserBatch,
   type CommentEvent,
   type Element,
@@ -74,6 +75,8 @@ export type SyncHandlers = {
   connected: () => void;
   status: (status: Status) => void;
   comment: (event: CommentEvent) => void;
+  /** Another agent works on the board now, or its session has changed. */
+  agent: (event: BoardAgentEvent) => void;
   /** The board does not exist, or was deleted while open. */
   missing: () => void;
   connectionError: (error: unknown) => void;
@@ -383,7 +386,9 @@ export class BoardSync {
       this.enqueue(async () => {
         if (socket !== this.socket) return;
         const event = serverEvent.parse(JSON.parse(data));
-        if ("comment" in event) {
+        if (event.type === "board:agent") {
+          this.on.agent(event);
+        } else if ("comment" in event) {
           this.on.comment(event);
         } else if (event.type === "ack") {
           await this.accept(event);

@@ -1,6 +1,7 @@
 import {
   type CommentAnchor,
   type FeedbackDelivery,
+  agentSession,
   boardComment,
   boardMetadata,
   discardOriginResult,
@@ -54,9 +55,12 @@ export async function listBoards(includeArchived: boolean, query = "") {
 }
 export const createBoard = async (input: BoardInput) =>
   read(boardMetadata, await request("/api/boards", post(input)));
-export const updateBoard = async (id: string, input: BoardInput) =>
+export const updateBoard = async (id: string, input: BoardInput & { agentId?: string | null }) =>
   read(boardMetadata, await request(boardApi(id), send("PATCH", input)));
 export const deleteBoard = (id: string) => request(boardApi(id), send("DELETE"));
+
+/** The most recently updated session comes first. */
+export const listAgents = async () => read(agentSession.array(), await request("/api/agents"));
 
 const comments = (board: string) => `${boardApi(board)}/comments`;
 export const listComments = async (board: string) =>
@@ -112,6 +116,9 @@ export const listTargets = async () =>
 export const listDeliveries = async (board: string) =>
   read(feedbackDelivery.array(), await request(feedback(board)));
 
+/** The board has another agent than the message was meant for. Nothing was stored or sent. */
+export class AgentChangedError extends RequestError {}
+
 // A failed delivery is still a stored receipt, sent with status 502.
 async function receipt(url: string, init: RequestInit): Promise<FeedbackDelivery> {
   const response = await fetch(url, init).catch(() => {
@@ -120,10 +127,12 @@ async function receipt(url: string, init: RequestInit): Promise<FeedbackDelivery
   const body: unknown = await response.json().catch(() => undefined);
   const parsed = feedbackDelivery.safeParse(body);
   if (parsed.success) return parsed.data;
-  const message = (body as { error?: unknown } | undefined)?.error;
-  throw new RequestError(
+  const details = (body ?? {}) as { error?: unknown; currentAgentId?: unknown };
+  // A changed revision has the same status, but it doesn't name an agent.
+  const agentChanged = response.status === 409 && details.currentAgentId !== undefined;
+  throw new (agentChanged ? AgentChangedError : RequestError)(
     response.status,
-    typeof message === "string" ? message : "The server sent an unexpected response.",
+    typeof details.error === "string" ? details.error : "The server sent an unexpected response.",
   );
 }
 
@@ -133,9 +142,11 @@ export type FeedbackInput = {
   selectedIds: string[];
   /** The server refuses the message with status 409 if the board has another revision. */
   expectedRevision?: number;
+  /** The server also refuses it if the board has another agent. Null stands for no agent. */
+  expectedAgentId?: string | null;
   screenshotScope: "board" | "selection" | "none";
   /** Repeating a key returns the receipt of the first request and sends nothing. */
-  idempotencyKey: string;
+  idempotencyKey?: string;
   pngSha256?: string;
   /** Only for the "selection" scope: the server adds them to the bounds of the selection. */
   pixelWidth?: number;
@@ -144,8 +155,11 @@ export type FeedbackInput = {
 };
 export const sendFeedback = (board: string, payload: FeedbackInput) =>
   receipt(feedback(board), post(payload));
-export const retryFeedback = (board: string, delivery: string) =>
-  receipt(`${feedback(board)}/${delivery}/retry`, post({}));
+export const retryFeedback = (
+  board: string,
+  delivery: string,
+  input: Pick<FeedbackInput, "expectedAgentId"> = {},
+) => receipt(`${feedback(board)}/${delivery}/retry`, post(input));
 
 export async function uploadAsset(body: Blob) {
   const response = await request("/api/assets", { method: "POST", body });

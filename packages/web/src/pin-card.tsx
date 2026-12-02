@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { deleteComment, discardOrigin, resolveThread } from "./api";
 import { type Pin, authorName } from "./comments";
-import { type Dispatch, dispatchTask, refreshDispatch } from "./dispatch";
+import { type Dispatch, canRetry, dispatchTask, useDispatchRefresh } from "./dispatch";
 import { Floating, useScene } from "./floating";
 import { Icon } from "./icons";
-import { PromptField } from "./magic-pen";
 import {
   type Draft,
   type TaskContext,
@@ -13,7 +12,8 @@ import {
   removeDraft,
   saveTask,
 } from "./outbox";
-import { needsRetry, pinIcon, pinStatus } from "./pins";
+import { pinIcon, pinStatus } from "./pins";
+import { PromptField } from "./prompt";
 import {
   anchorLabel,
   anchorPoint,
@@ -232,7 +232,7 @@ function Snapshot({ sha256 }: { sha256: string }) {
 
 /** Says nothing unless a webhook needs attention. Most tasks never have one. */
 function Delivery({
-  context: { boardId, board, targets, report },
+  context: { boardId, board, targets, agents, report },
   id,
   dispatches,
   sending,
@@ -245,20 +245,9 @@ function Delivery({
   const dispatch = dispatches[id];
   const busy = sending.has(id);
   const state = dispatch?.state;
-  const refresh = useCallback(
-    () => void refreshDispatch(boardId, id).catch(report),
-    [boardId, id, report],
-  );
+  useDispatchRefresh(boardId, busy ? undefined : id, state, report);
 
-  useEffect(() => {
-    if (busy || (state !== "failed" && state !== "pending")) return;
-    refresh();
-    if (state !== "pending") return;
-    const timer = setInterval(refresh, 2000);
-    return () => clearInterval(timer);
-  }, [busy, state, refresh]);
-
-  if (!dispatch || busy || !needsRetry(dispatch)) return null;
+  if (busy || !canRetry(dispatch, board?.agentId)) return null;
   return (
     <div className="delivery">
       <p>
@@ -268,7 +257,7 @@ function Delivery({
       <button
         type="button"
         className="button"
-        onClick={() => void dispatchTask(boardId, id, dispatch, report, board, targets)}
+        onClick={() => void dispatchTask(boardId, id, dispatch, report, board, targets, agents)}
       >
         <Icon name="retry" />
         Retry

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { type Element, browserBatch } from "@whiteboard/shared";
+import { type BoardAgentEvent, type Element, browserBatch } from "@whiteboard/shared";
 import { BoardSync } from "../src/sync";
 
 const saved: Element[][] = [];
@@ -83,6 +83,7 @@ const inline = "data:image/png;base64,AAAA";
 async function open() {
   const editor = { elements: [] as readonly Element[], protectedIds: new Set<string>() };
   const errors: unknown[] = [];
+  const agents: BoardAgentEvent[] = [];
   const ready = Promise.withResolvers<void>();
   const sync = new BoardSync(new URL("/api/boards/board", server.url).href, {
     read: () => ({ elements: editor.elements, protectedIds: editor.protectedIds }),
@@ -93,13 +94,14 @@ async function open() {
     connected: ready.resolve,
     status() {},
     comment() {},
+    agent: (event) => agents.push(event),
     missing() {},
     connectionError: ready.reject,
     editError: (error) => errors.push(error),
   });
   void sync.start();
   await ready.promise;
-  return { editor, errors, sync };
+  return { agents, editor, errors, sync };
 }
 
 test("a locally rejected edit stays unsaved until it is corrected, removed or discarded", async () => {
@@ -157,6 +159,28 @@ test("flush waits for deferred remote updates on protected elements before succe
     expect(await sync.flush()).toBe(true);
     expect(sync.hasDeferred).toBe(false);
     expect(editor.elements[0]).toMatchObject({ id: "box", text: "Remote" });
+  } finally {
+    sync.stop();
+  }
+});
+
+test("agent events arrive in order and leave the board's revision alone", async () => {
+  const { agents, sync } = await open();
+  try {
+    const before = sync.revision;
+    const agent = {
+      ...{ id: "planner", name: "Planner", group: null, kind: "planner", link: null, ref: null },
+      ...{ targetId: null, createdAt: 1, updatedAt: 1 },
+    };
+    const event = { type: "board:agent" as const, boardId: "board" };
+    const sent: BoardAgentEvent[] = [
+      { ...event, agentId: agent.id, agent },
+      { ...event, agentId: null, agent: null },
+    ];
+    for (const entry of sent) activeSocket?.send(JSON.stringify(entry));
+    while (agents.length < sent.length) await Bun.sleep(1);
+    expect(agents).toEqual(sent);
+    expect(sync.revision).toBe(before);
   } finally {
     sync.stop();
   }

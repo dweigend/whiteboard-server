@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { Icon, type IconName } from "./icons";
+import { isComposing } from "./shortcuts";
 
 /** Returns a message to show. An expired session opens the sign-in dialog and returns "". */
 export const ReportContext = createContext<(error: unknown) => string>(() => "");
@@ -29,8 +30,8 @@ export function useEscape(active: boolean, onEscape: () => void) {
   useEffect(() => {
     if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      if (document.querySelector("dialog[open], :popover-open")) return;
+      if (event.key !== "Escape" || isComposing(event)) return;
+      if (document.querySelector("dialog[open], :popover-open, .suggestions")) return;
       handler.current();
     };
     // Excalidraw stops this event while the canvas has the focus.

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  boardAgentEvent,
   boardMetadata,
   commentEvents,
   feedbackTargetsJson,
@@ -501,6 +502,7 @@ export const serverEvent = z.discriminatedUnion("type", [
     error: z.string(),
     batchId: id.optional(),
   }),
+  boardAgentEvent,
   ...commentEvents,
 ]);
 export type Scene = z.infer<typeof scene>;

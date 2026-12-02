@@ -25,6 +25,7 @@ const shots = process.env.BROWSER_SCREENSHOTS;
 const directory = await mkdtemp(join(tmpdir(), "whiteboard-app-"));
 
 const received: string[] = [];
+const receivedPaths: string[] = [];
 let receiverStatus = 200;
 const receiver = Bun.serve({
   hostname: "127.0.0.1",
@@ -32,6 +33,7 @@ const receiver = Bun.serve({
   async fetch(req) {
     assert.equal(req.headers.get("content-type"), "application/json");
     received.push(await req.text());
+    receivedPaths.push(new URL(req.url).pathname);
     return new Response(null, { status: receiverStatus });
   },
 });
@@ -45,6 +47,7 @@ const server = startServer({
     // The Magic Pen must skip this target, because its agents expect a form.
     { id: "archive", name: "Archive", url: receiver.url.href, format: "multipart" },
     { id: "drawing-agent", name: "Drawing agent", url: receiver.url.href, format: "json", secret },
+    { id: "review-agent", name: "Review agent", url: `${receiver.url.href}review`, format: "json" },
   ]),
 });
 const origin = server.url.origin;
@@ -264,6 +267,12 @@ const pin = (page: Page, text: string) =>
 const pinStatus = (page: Page, text: string) => pin(page, text).getAttribute("data-status");
 const composer = (page: Page) => page.getByRole("region", { name: "Ask AI" });
 const card = (page: Page) => page.locator(".pin-card");
+const suggestions = (page: Page) => page.getByRole("listbox", { name: "Suggestions" });
+const options = (page: Page) => suggestions(page).locator(".suggestion-label").allTextContents();
+const highlighted = (page: Page) =>
+  suggestions(page).locator('[aria-selected="true"] .suggestion-label').allTextContents();
+const agentRow = (page: Page) => page.locator(".agent-row");
+const agentName = (page: Page) => agentRow(page).locator(".agent-name").textContent();
 const queueButton = (page: Page) => page.getByRole("button", { name: /^AI tasks/ });
 const library = (page: Page) => page.getByRole("complementary", { name: "Library" });
 
@@ -313,7 +322,9 @@ try {
     watch(page);
     let holdEdits = false;
     const held: (() => void)[] = [];
+    let dropConnection = async () => {};
     await page.routeWebSocket("**/ws?*", (client) => {
+      dropConnection = () => client.close();
       const upstream = client.connectToServer();
       client.onMessage((wire) => {
         if (holdEdits) held.push(() => upstream.send(wire));
@@ -615,6 +626,19 @@ try {
     await pin(quietPage, "Make this a hero section.").click();
     await card(quietPage).getByText("Queued").waitFor();
     await quietPage.waitForTimeout(300);
+    await queueButton(quietPage).click();
+    assert.equal(await agentName(quietPage), "No agent");
+    await agentRow(quietPage).getByText("2 queued").waitFor();
+    await quietPage.keyboard.press("Escape");
+    await boardAction(quietPage, "Whiteboard", "Board settings…");
+    await dialog(quietPage, "Board settings").getByLabel("Description").waitFor();
+    assert.equal(
+      await quietPage.getByLabel("Default agent target").count(),
+      0,
+      "nothing to choose",
+    );
+    await quietPage.keyboard.press("Escape");
+    await quietPage.keyboard.press("Escape");
     assert.equal(await quietPage.getByRole("alert").count(), 0, "no errors without a webhook");
     assert.equal(await quietPage.locator(".delivery, [data-retry]").count(), 0);
     assert.deepEqual(quietPosts, [
@@ -1223,6 +1247,379 @@ try {
     await connected(page);
     await second.close();
 
+    // Commands and mentions complete plain text, with the keyboard alone
+    const launch = await createBoard(page, "Launch plan", "Drawing engine");
+    const launchPath = `/api/boards/${launch}`;
+    const box = { type: "box" as const, frameId: "landing" };
+    const launchBase = await client.applyBoardOperations(launch, {
+      idempotencyKey: "launch",
+      baseRevision: 0,
+      operations: [
+        { id: "landing", type: "frame", x: 0, y: 0, width: 420, height: 460, name: "Landing page" },
+        { id: "hero", ...box, x: 24, y: 24, width: 372, height: 200, text: "Hero image" },
+        { id: "claim", ...box, x: 24, y: 248, width: 372, height: 84, text: "One clear promise" },
+        { id: "start", ...box, x: 24, y: 356, width: 180, height: 64, text: "Get started" },
+        { id: "pricing", type: "frame", x: -380, y: 300, width: 300, height: 160, name: "Pricing" },
+        {
+          id: "mood",
+          type: "frame",
+          x: -380,
+          y: 0,
+          width: 300,
+          height: 150,
+          name: "Frame 3",
+          ref: { role: "style", label: "Mood Board" },
+        },
+        ...colors.map((_, index) => ({
+          id: `tone-${index}`,
+          type: "ellipse" as const,
+          x: -355 + index * 88,
+          y: 38,
+          width: 74,
+          height: 74,
+          frameId: "mood",
+        })),
+      ],
+    });
+    await client.applyBoardOperations(launch, {
+      idempotencyKey: "launch-colors",
+      baseRevision: launchBase.revision,
+      operations: [
+        ...colors.map((color, index) => ({ id: `tone-${index}`, color, stroke: color })),
+        { id: "hero", color: "#ffe8cc", stroke: "#d9480f" },
+        { id: "start", color: "#c3fae8", stroke: "#087f5b" },
+      ].map(({ id, color, stroke }) => ({
+        id,
+        type: "update" as const,
+        backgroundColor: color,
+        strokeColor: stroke,
+        fillStyle: "solid",
+      })),
+    });
+    toScreen = await reopen(page, launch);
+    const hero = await selectShape(page, launch, "Hero image", toScreen);
+    await page.keyboard.press("Shift+M");
+    await composer(page).getByText("Rectangle “Hero image”").waitFor();
+    const launchPrompt = await prompt.elementHandle();
+    assert.ok(launchPrompt);
+    await page.keyboard.type("/");
+    await suggestions(page).waitFor();
+    assert.deepEqual(await options(page), ["/picture", "/style", "/mermaid", "/research"]);
+    const listBox = await suggestions(page).boundingBox();
+    const promptBox = await prompt.boundingBox();
+    assert.ok(listBox && promptBox && listBox.y >= promptBox.y + promptBox.height, "below");
+    await page.keyboard.press("ArrowUp");
+    assert.deepEqual(await highlighted(page), ["/research"], "the highlight wraps");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    assert.deepEqual(await highlighted(page), ["/style"]);
+    const option = suggestions(page).locator('[aria-selected="true"]');
+    assert.equal(
+      await prompt.getAttribute("aria-activedescendant"),
+      await option.getAttribute("id"),
+    );
+    // Escape belongs to the list first, and the same text doesn't open it again.
+    await page.keyboard.press("Escape");
+    await suggestions(page).waitFor({ state: "hidden" });
+    assert.ok(await composer(page).isVisible(), "Escape only closes the list");
+    await page.keyboard.type("p");
+    assert.equal(await suggestions(page).count(), 0);
+    assert.equal(await prompt.inputValue(), "/p");
+    await prompt.fill("");
+    await page.keyboard.type("/p");
+    await suggestions(page).waitFor();
+    assert.deepEqual(await options(page), ["/picture"]);
+    // An input method uses Enter and Escape for its own text.
+    for (const key of ["Enter", "Escape"]) {
+      for (const state of [{ isComposing: true }, { keyCode: 229 }]) {
+        const untouched = await launchPrompt.evaluate(
+          (el, init) =>
+            el.dispatchEvent(
+              new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true }),
+            ),
+          { key, ...state },
+        );
+        assert.ok(untouched, `${key} belongs to the input method`);
+        assert.ok(await suggestions(page).isVisible());
+        assert.equal(await prompt.inputValue(), "/p");
+      }
+    }
+    await page.keyboard.press("Enter");
+    await suggestions(page).waitFor({ state: "hidden" });
+    assert.equal(await prompt.inputValue(), "/picture ");
+    assert.ok(await composer(page).isVisible(), "accepting doesn't send");
+    await page.keyboard.type("Paint this like @");
+    await suggestions(page).waitFor();
+    assert.deepEqual(await options(page), ["Mood Board", "Landing page", "Pricing"]);
+    await suggestions(page).getByText("style", { exact: true }).waitFor();
+    await screenshot(page, "01-shortcuts-autocomplete");
+    await page.keyboard.type("mood");
+    assert.deepEqual(await options(page), ["Mood Board"]);
+    await page.keyboard.press("Tab");
+    await suggestions(page).waitFor({ state: "hidden" });
+    assert.ok(await prompt.evaluate((el) => document.activeElement === el), "Tab stays here");
+    await page.keyboard.type("for @LAND");
+    await suggestions(page).getByText("Landing page").click();
+    await page.keyboard.type("and /style or me@mood");
+    assert.equal(await suggestions(page).count(), 0, "this is only text");
+    const pictureTask =
+      "/picture Paint this like @[Mood Board] for @[Landing page] and /style or me@mood";
+    assert.equal(await prompt.inputValue(), pictureTask);
+    // A command in front of finished text keeps all of it.
+    await prompt.fill("make it blue");
+    await page.keyboard.press("Home");
+    await page.keyboard.type("/st");
+    await page.keyboard.press("Enter");
+    assert.equal(await prompt.inputValue(), "/style make it blue");
+    await page.keyboard.type("now ");
+    assert.equal(await prompt.inputValue(), "/style now make it blue", "the caret follows");
+    assert.deepEqual(await commentsOf(launch), [], "nothing was sent so far");
+    await prompt.fill(pictureTask);
+    const beforePicture = received.length;
+    await page.keyboard.press("Enter");
+    await composer(page).waitFor({ state: "hidden" });
+    await until(() => received.length === beforePicture + 1, "the picture task was sent");
+    const [picture] = await commentsOf(launch);
+    assert.ok(picture);
+    assert.equal(picture.body, pictureTask, "the prompt is saved as plain text");
+    assert.equal(picture.anchor.type === "element" && picture.anchor.elementId, hero.id);
+    const pictureEnvelope = feedbackEnvelope.parse(JSON.parse(received.at(-1) ?? ""));
+    assert.ok(pictureEnvelope.note.startsWith(`${pictureTask}\n\n`));
+    assert.equal(pictureEnvelope.agent, null);
+    assert.equal(receivedPaths.at(-1), "/");
+
+    // The same list in the queue. Unknown commands are sent like any other text
+    await queueButton(page).click();
+    const boardPrompt = page.getByLabel("Ask about the whole board");
+    await boardPrompt.click();
+    await page.keyboard.type("/re");
+    assert.deepEqual(await options(page), ["/research"]);
+    await page.keyboard.press("Escape");
+    assert.ok(await boardPrompt.isVisible(), "the queue stays open");
+    await boardPrompt.fill("");
+    await page.keyboard.type("/foo");
+    assert.equal(await suggestions(page).count(), 0);
+    await page.keyboard.press("Enter");
+    await boardPrompt.waitFor({ state: "hidden" });
+    await until(() => received.length === beforePicture + 2, "the unknown command was sent");
+    const unknown = (await commentsOf(launch)).find(({ body }) => body === "/foo");
+    assert.ok(unknown);
+    await client.updateComment(launch, unknown.id, { status: "done" });
+
+    // Agents register with a bearer token. The queue follows their binding live
+    const register = async (id: string, body: Record<string, unknown>) => {
+      const response = await fetch(`${origin}/api/agents/${id}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 200);
+    };
+    const agentLink = `${origin}/healthz`;
+    const planner = { name: "Landing page plan", group: "Studio", kind: "planner" };
+    const reviewer = {
+      ...{ name: "Visual review", group: "Studio", kind: "reviewer", ref: "session-7" },
+      ...{ link: agentLink, targetId: "review-agent" },
+    };
+    await queueButton(page).click();
+    await agentRow(page).getByText("1 queued").waitFor();
+    assert.equal(await agentName(page), "Default agent");
+    assert.equal(await agentRow(page).getByRole("link").count(), 0);
+    const launchLoads: string[] = [];
+    page.on("framenavigated", (frame) => launchLoads.push(frame.url()));
+    const handoffs: Record<string, unknown>[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith(`${launchPath}/feedback`))
+        handoffs.push(request.postDataJSON());
+    });
+    await register("planner", planner);
+    await Bun.sleep(5);
+    await register("reviewer", reviewer);
+    await agentTool("attach_agent", { boardId: launch, id: "planner", ...planner });
+    await until(async () => (await agentName(page)) === planner.name, "attached live");
+    assert.equal(await agentRow(page).locator(".monogram").textContent(), "Pl");
+    await agentRow(page).getByText("Studio").waitFor();
+    planner.name = "Launch planning";
+    await register("planner", planner);
+    await until(async () => (await agentName(page)) === planner.name, "renamed live");
+    await agentTool("detach_agent", { boardId: launch, expectedAgentId: "planner" });
+    await until(async () => (await agentName(page)) === "Default agent", "detached live");
+    await agentTool("attach_agent", { boardId: launch, id: "planner", ...planner });
+    await until(async () => (await agentName(page)) === planner.name, "attached again");
+    // Events aren't replayed, so a new connection loads what it missed.
+    const gate = Promise.withResolvers<void>();
+    const reconnecting = Promise.withResolvers<void>();
+    await page.route(`**${launchPath}`, async (route) => {
+      reconnecting.resolve();
+      await gate.promise;
+      await route.continue();
+    });
+    await dropConnection();
+    await reconnecting.promise;
+    await agentTool("detach_agent", { boardId: launch });
+    gate.resolve();
+    await until(async () => (await agentName(page)) === "Default agent", "caught up");
+    await page.unroute(`**${launchPath}`);
+    await connected(page);
+    await agentTool("attach_agent", { boardId: launch, id: "planner", ...planner });
+    await until(async () => (await agentName(page)) === planner.name, "attached once more");
+    assert.deepEqual(handoffs, [], "only a switch in the browser hands tasks over");
+
+    // The picker takes the place of the tasks
+    const toggle = agentRow(page).getByRole("button", { name: "Change agent" });
+    const agentList = page.getByRole("list", { name: "Agents" });
+    const agentOption = (name: string) => agentList.getByRole("button", { name });
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+    await agentOption("No agent").waitFor();
+    assert.equal(await page.locator(".task").filter({ hasText: "/picture" }).count(), 0);
+    assert.deepEqual(await agentList.locator(".task-body").allTextContents(), [
+      planner.name,
+      reviewer.name,
+      "No agent",
+    ]);
+    assert.equal(await agentOption(planner.name).getAttribute("aria-pressed"), "true");
+    await screenshot(page, "02-queue-agent-picker");
+    await page.keyboard.press("Escape");
+    await agentList.waitFor({ state: "hidden" });
+    assert.ok(await agentRow(page).isVisible(), "Escape goes back to the tasks");
+    assert.ok(await toggle.evaluate((el) => document.activeElement === el));
+
+    // A new agent hears about the open task at its own target
+    const beforeHandoff = received.length;
+    await toggle.click();
+    await agentOption(reviewer.name).click();
+    await agentList.waitFor({ state: "hidden" });
+    assert.equal(await agentName(page), reviewer.name);
+    assert.ok(await toggle.evaluate((el) => document.activeElement === el));
+    await page.locator(".task").filter({ hasText: "/picture" }).waitFor();
+    assert.equal((await boards()).find(({ id }) => id === launch)?.agentId, "reviewer");
+    await until(() => received.length === beforeHandoff + 1, "the handoff was sent");
+    await page.waitForTimeout(300);
+    assert.equal(received.length, beforeHandoff + 1, "one handoff for all tasks");
+    assert.equal(handoffs.length, 1);
+    assert.equal(sendFeedback.parse(handoffs[0]).targetId, "review-agent");
+    assert.equal(sendFeedback.parse(handoffs[0]).expectedAgentId, "reviewer");
+    assert.ok(!("idempotencyKey" in (handoffs[0] ?? {})));
+    const handoff = feedbackEnvelope.parse(JSON.parse(received.at(-1) ?? ""));
+    assert.equal(receivedPaths.at(-1), "/review");
+    assert.deepEqual(handoff.agent, { id: "reviewer", name: reviewer.name, ref: reviewer.ref });
+    assert.ok(handoff.note.includes(`1 open task:\n- ${picture.id}: ${pictureTask}`));
+    assert.ok(!handoff.note.includes(unknown.id), "finished tasks aren't handed over");
+    await agentRow(page).getByText("1 queued").waitFor();
+
+    const session = agentRow(page).getByRole("link", { name: `Open ${reviewer.name}` });
+    assert.deepEqual(
+      [
+        await session.getAttribute("href"),
+        await session.getAttribute("target"),
+        await session.getAttribute("rel"),
+      ],
+      [agentLink, "_blank", "noopener noreferrer"],
+    );
+    const [popup] = await Promise.all([context.waitForEvent("page"), session.click()]);
+    await popup.waitForURL(agentLink);
+    assert.equal(await popup.evaluate(() => window.opener), null);
+    await popup.close();
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false", "the link isn't the row");
+
+    // New tasks use the agent's target too, and the composer shows who gets them
+    await page.keyboard.press("Escape");
+    await selectShape(page, launch, "Get started", toScreen);
+    await page.keyboard.press("Shift+M");
+    const mark = composer(page).getByRole("img", { name: reviewer.name });
+    assert.equal(await mark.textContent(), "Re");
+    assert.equal(await mark.getAttribute("title"), reviewer.name);
+    const markBox = await mark.boundingBox();
+    const headingBox = await composer(page).getByRole("heading").boundingBox();
+    assert.ok(markBox && headingBox && markBox.x + markBox.width <= headingBox.x);
+    assert.equal(await composer(page).getByRole("button", { name: "Change agent" }).count(), 0);
+    await page.keyboard.type("Round these corners.");
+    await page.keyboard.press("Enter");
+    await until(() => received.length === beforeHandoff + 2, "sent to the agent's target");
+    assert.equal(receivedPaths.at(-1), "/review");
+
+    // A failure only shows up while the board has the agent that wasn't reached
+    receiverStatus = 503;
+    const subtitle = "Add a subtitle.";
+    await selectShape(page, launch, "Get started", toScreen);
+    await page.keyboard.press("Shift+M");
+    await composer(page).waitFor();
+    await page.keyboard.type(subtitle);
+    await page.keyboard.press("Enter");
+    const retry = agentRow(page).getByRole("button", { name: "Not reached. Try again" });
+    const retryPins = page.locator("button.pin[data-retry]");
+    const taskRetry = card(page).getByRole("button", { name: "Retry" });
+    await queueButton(page).click();
+    await retry.waitFor();
+    await retryPins.waitFor();
+    await agentTool("attach_agent", { boardId: launch, id: "planner", ...planner });
+    await agentRow(page).getByText("3 queued").waitFor();
+    assert.equal(await retry.count(), 0);
+    await retryPins.waitFor({ state: "hidden" });
+    await page.locator(".task").filter({ hasText: subtitle }).click();
+    await card(page).getByText(subtitle).waitFor();
+    assert.equal(await taskRetry.count(), 0, "another agent's delivery can't be retried");
+    await agentTool("attach_agent", { boardId: launch, id: "reviewer", ...reviewer });
+    await taskRetry.waitFor();
+    await retryPins.waitFor();
+    await page.keyboard.press("Escape");
+
+    // A failed handoff says so in the row, and a click sends it again
+    await queueButton(page).click();
+    await retry.waitFor();
+    await toggle.click();
+    await agentOption(planner.name).click();
+    await until(async () => (await agentName(page)) === planner.name, "handed over");
+    await retry.waitFor();
+    await retryPins.waitFor({ state: "hidden" });
+    assert.equal(receivedPaths.at(-1), "/", "without a target of its own, the first one is used");
+    assert.match((await retry.getAttribute("title")) ?? "", /HTTP 503/);
+    receiverStatus = 200;
+    const beforeRetry = received.length;
+    await retry.click();
+    await agentRow(page).getByText("3 queued").waitFor();
+    await until(() => received.length === beforeRetry + 1, "the handoff was sent again");
+    assert.equal(received.at(-1), received.at(-2), "a retry sends the same handoff");
+    await client.updateComment(launch, picture.id, { status: "working" });
+    await agentRow(page).getByText("Working").waitFor();
+    for (const { id } of await commentsOf(launch)) {
+      await client.updateComment(launch, id, { status: "done" });
+    }
+    await until(async () => (await agentRow(page).locator(".agent-work").count()) === 0, "idle");
+
+    // Without an agent or without open tasks, nobody has to be told
+    await toggle.click();
+    await agentOption(reviewer.name).click();
+    await until(async () => (await agentName(page)) === reviewer.name, "switched back");
+    await toggle.click();
+    await agentOption("No agent").click();
+    await until(async () => (await agentName(page)) === "Default agent", "no agent");
+    await page.waitForTimeout(300);
+    assert.equal(received.length, beforeRetry + 1);
+    assert.deepEqual(launchLoads, [], "all of this without a reload");
+    await page.keyboard.press("Escape");
+
+    // With a single target there is nothing to choose, and saving keeps the board's target
+    const target = async () => (await boards()).find(({ id }) => id === checkout)?.feedbackTargetId;
+    assert.equal(await target(), "drawing-agent");
+    const targetsPath = "**/api/feedback-targets";
+    await page.route(targetsPath, (route) =>
+      route.fulfill({ json: [{ id: "review-agent", name: "Review agent", format: "json" }] }),
+    );
+    await openBoards(page);
+    await boardAction(page, "Checkout flow", "Board settings…");
+    await until(
+      async () => (await settings.getByLabel("Default agent target").count()) === 0,
+      "no choice with one target",
+    );
+    await settings.getByLabel("Description").fill("Payment and receipt");
+    await settings.getByRole("button", { name: "Save" }).click();
+    await settings.waitFor({ state: "hidden" });
+    assert.equal(await target(), "drawing-agent", "a hidden choice changes nothing");
+    await page.unroute(targetsPath);
+    await page.keyboard.press("Escape");
+
     // Personal library: empty at first, then shared through the server
     const libraryItems = async () => libraryListResponse.parse(await get("/api/library")).items;
     const photo = await page.evaluate(async () => {
@@ -1658,7 +2055,7 @@ try {
     assert.deepEqual([...external], [], "no external requests");
     assert.deepEqual(problems, []);
     console.log(
-      "Chromium passed the minimal chrome, projects and guarded board switches, Magic Pen tasks with and without a webhook, live agent work over MCP with discard, reference frames, the personal library, and all layouts.",
+      "Chromium passed the minimal chrome, projects and guarded board switches, Magic Pen tasks with and without a webhook, live agent work over MCP with discard, reference frames, prompt shortcuts, agent bindings with handoffs, the personal library, and all layouts.",
     );
   } catch (error) {
     for (const context of browser.contexts()) {

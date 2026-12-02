@@ -354,9 +354,12 @@ function Editor({
               projectId: text(form, "projectId"),
               description: text(form, "description"),
             };
-            const target = text(form, "feedbackTargetId") || null;
-            // An unchanged target may have been removed from the server since it was chosen.
-            if (target !== (board?.feedbackTargetId ?? null)) input.feedbackTargetId = target;
+            // Without a choice of targets, the board keeps the one it has.
+            if (form.has("feedbackTargetId")) {
+              const target = text(form, "feedbackTargetId") || null;
+              // An unchanged target may have been removed from the server since it was chosen.
+              if (target !== (board?.feedbackTargetId ?? null)) input.feedbackTargetId = target;
+            }
             const saved = await (board ? updateBoard(board.id, input) : createBoard(input));
             await onChanged();
             if (!board) void onOpen(saved.id);
@@ -370,7 +373,9 @@ function Editor({
             nodes={nodes}
           />
           <DescriptionField value={board?.description} />
-          <TargetField value={board?.feedbackTargetId ?? ""} targets={data.targets} />
+          {data.targets.length > 1 && (
+            <TargetField value={board?.feedbackTargetId ?? ""} targets={data.targets} />
+          )}
         </FormDialog>
       );
     }

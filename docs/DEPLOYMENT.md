@@ -74,6 +74,18 @@ bun run whiteboard mcp --stdio
 
 The `whiteboard mcp --stdio` command forwards calls over HTTP and can run on a separate machine. Agents can poll `list_comments` with `kind: "ai_task"` and `status: "open"` for a board. They can read the pin's snapshot and context, write results to the board, and update the task thread through MCP.
 
+### Register an agent and bind it to a board
+
+With `WHITEBOARD_URL` and `WHITEBOARD_API_TOKEN` set, register a session and bind it in one command.
+
+```sh
+bun run whiteboard agents attach default --id reviewer --name "Review agent"
+```
+
+Use `agents list` to see registered sessions and `agents detach <board-id> --expected-agent-id reviewer` to clear the binding if it still points to that session. MCP clients can use `list_agents`, `attach_agent`, and `detach_agent`. With authentication enabled, registration and deletion via `/api/agents/:id` and atomic attach require a bearer token. Authenticated browsers can list sessions via `/api/agents` and set `agentId` on the board. The board’s sockets receive a `board:agent` event when the binding or the bound session changes.
+
+When polling for work, claim an open task with `update_comment` using `expectedStatus: "open"` and `status: "working"`. A `409` with `currentStatus` tells you the task changed before your claim.
+
 ### Push Magic Pen tasks to a webhook
 
 To trigger an external workflow when a task is posted, configure a JSON feedback target and recreate the container. Store the webhook secret alongside your deployment credentials.
@@ -83,7 +95,7 @@ export FEEDBACK_TARGETS_JSON='[{"id":"agent","url":"https://agent.example.com/wh
 docker compose -f docker/docker-compose.yml up -d
 ```
 
-Magic Pen uses a configured JSON target and prefers the board's target when it is a JSON target. Each target requires `id` and `url`. Optional fields are `name`, `format` (`multipart` by default), `secret`, `signatureHeader`, `signaturePrefix`, and `timeoutMs` (defaults to `15000`, range `1` to `120000`). A JSON target receives the feedback envelope as the request body.
+Magic Pen uses a configured JSON target. It prefers the bound agent's `targetId`, then the board's target, then the first JSON target, and skips targets in another format. Choosing another agent in the queue while tasks are open sends one extra delivery that lists them. Board settings show the target only when there is more than one. Each target requires `id` and `url`. Optional fields are `name`, `format` (`multipart` by default), `secret`, `signatureHeader`, `signaturePrefix`, and `timeoutMs` (defaults to `15000`, range `1` to `120000`). A JSON target receives the feedback envelope as the request body. For a bound board, `envelope.agent` contains the session’s `id`, `name`, and optional routing reference `ref`. For an unbound board it is `null`.
 
 With a `secret` set, check `X-Whiteboard-Timestamp` and verify `X-Whiteboard-Signature: sha256=<hex>` using HMAC-SHA256 over the Unix timestamp, a literal period, and the raw JSON envelope bytes. Use `X-Whiteboard-Delivery-Id` to deduplicate retries. Webhook delivery status is independent of task status. See the [architecture contract](ARCHITECTURE.md#32-auth-trust--ssrf-safe-send-to-agent-feedback) for the envelope and optional signature header.
 

@@ -214,6 +214,9 @@ export class Comments {
   patch(board: string, id: string, input: z.output<typeof patchComment>) {
     return this.db.transaction(() => {
       const old = this.get(board, id);
+      if (input.expectedStatus !== undefined && old.status !== input.expectedStatus) {
+        throw new HttpError(409, "Comment status has changed", { currentStatus: old.status });
+      }
       const now = Date.now();
       this.validateSnapshot(input.snapshotSha256);
       const legacyStatus =

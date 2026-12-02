@@ -30,7 +30,7 @@ export function App() {
   }, []);
 
   const workspace = useWorkspace(report);
-  const { refresh } = workspace;
+  const { refresh, receive } = workspace;
 
   const leave = useCallback(async () => {
     const current = editor.current;
@@ -85,7 +85,7 @@ export function App() {
   useEffect(() => {
     latestRefresh.current = refresh;
   }, [refresh]);
-  const onMissing = useCallback(() => void latestRefresh.current(), []);
+  const refreshLatest = useCallback(() => latestRefresh.current(), []);
 
   const setEditor = useCallback((next: Editor | undefined) => {
     editor.current = next;
@@ -99,6 +99,7 @@ export function App() {
             key={boardId}
             boardId={boardId}
             workspace={workspace.data}
+            workspaceError={workspace.error}
             session={session}
             locked={locked}
             theme={theme}
@@ -107,7 +108,8 @@ export function App() {
             onBoards={toggleBoards}
             onCloseBoards={closeBoards}
             onEditor={setEditor}
-            onMissing={onMissing}
+            onRefresh={refreshLatest}
+            onAgent={receive}
             onOpenDefault={() => changeBoard("default", true)}
           />
         </div>

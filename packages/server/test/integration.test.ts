@@ -13,6 +13,7 @@ import {
   WS_LIMIT,
   ack,
   agentBatchResult,
+  agentSession,
   assetMetadata,
   boardComment,
   boardElementsPage,
@@ -83,9 +84,9 @@ function launch(directory: string, override: Record<string, string> = {}) {
   const base = instance.url.origin;
   const path = "/api/boards/default";
   const get = (route = path) => fetch(base + route, { headers: token });
-  const post = (route: string, body: unknown) =>
+  const json = (method: string, route: string, body: unknown) =>
     fetch(base + route, {
-      method: "POST",
+      method,
       headers: { ...token, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
@@ -95,13 +96,9 @@ function launch(directory: string, override: Record<string, string> = {}) {
     base,
     path,
     get,
-    post,
-    patch: (route: string, body: unknown) =>
-      fetch(base + route, {
-        method: "PATCH",
-        headers: { ...token, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
+    post: (route: string, body: unknown) => json("POST", route, body),
+    put: (route: string, body: unknown) => json("PUT", route, body),
+    patch: (route: string, body: unknown) => json("PATCH", route, body),
     remove: (route: string) => fetch(base + route, { method: "DELETE", headers: token }),
     snapshot: async () => scene.parse(await (await get()).json()),
   };
@@ -120,8 +117,8 @@ async function browserIdentity(base: string) {
   return cookie?.split(";")[0] ?? "";
 }
 
-async function connect(base: string, revision: number, cookie: string) {
-  const url = `${base.replace("http", "ws")}/api/boards/default/ws?revision=${revision}`;
+async function connect(base: string, revision: number, cookie: string, boardId = "default") {
+  const url = `${base.replace("http", "ws")}/api/boards/${boardId}/ws?revision=${revision}`;
   // Bun supports custom upgrade headers in addition to the DOM constructor overload.
   const Client = WebSocket as unknown as new (
     url: string,
@@ -1343,6 +1340,16 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
     attempts: 1,
   });
 
+  expect(
+    (
+      await app.put("/api/boards/default/agent", {
+        id: "reviewer",
+        name: "Reviewer",
+        ref: "queue-7",
+        targetId: "json",
+      })
+    ).status,
+  ).toBe(200);
   const json = await app.post(route, {
     targetId: "json",
     pngSha256,
@@ -1370,6 +1377,7 @@ test("feedback dispatches multipart and JSON using retained PNGs and exact signe
       deliveryId: result.deliveryId,
       boardRevision: 1,
       boardName: "Review plan",
+      agent: result === receipt ? null : { id: "reviewer", name: "Reviewer", ref: "queue-7" },
       boardUrl: "https://canvas.example/whiteboard/boards/default",
       pngSha256,
       screenshotUrl: `https://canvas.example/whiteboard/api/assets/${pngSha256}`,
@@ -1585,6 +1593,79 @@ test("stale feedback revisions create no delivery and send no webhook", async ()
   expect(await (await app.get(route)).json()).toEqual([]);
   expect((await app.post(route, { targetId: "hook", expectedRevision: 1 })).status).toBe(200);
   expect(requests).toBe(1);
+});
+
+test("feedback checks the expected agent before storing or dispatching a delivery", async () => {
+  let requests = 0;
+  const hook = receiver(() => {
+    requests++;
+    return new Response(null, { status: 204 });
+  });
+  const directory = await fixture();
+  const app = launch(directory, {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: hook }]),
+  });
+  expect((await app.put(`${app.path}/agent`, { id: "reviewer", name: "Reviewer" })).status).toBe(
+    200,
+  );
+  const route = `${app.path}/feedback`;
+  const input = { targetId: "hook", idempotencyKey: "feedback" };
+  const stale = await app.post(route, { ...input, expectedAgentId: null });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toEqual({
+    error: "Board agent has changed",
+    currentAgentId: "reviewer",
+  });
+  using db = new Database(join(directory, databaseName), { readonly: true });
+  expect(db.query("SELECT id FROM feedback_deliveries").all()).toEqual([]);
+  expect(requests).toBe(0);
+
+  const sent = await app.post(route, { ...input, expectedAgentId: "reviewer" });
+  expect(sent.status).toBe(200);
+  const receipt = feedbackDelivery.parse(await sent.json());
+  expect(db.query("SELECT id FROM feedback_deliveries").all()).toEqual([
+    { id: receipt.deliveryId },
+  ]);
+  expect(requests).toBe(1);
+
+  expect((await app.patch(app.path, { agentId: null })).status).toBe(200);
+  const replay = await app.post(route, { ...input, expectedAgentId: "reviewer" });
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toEqual(receipt);
+  expect(requests).toBe(1);
+});
+
+test("a feedback retry checks the current binding before reserving another attempt", async () => {
+  let requests = 0;
+  const hook = receiver(() => new Response(null, { status: ++requests === 1 ? 503 : 204 }));
+  const app = launch(await fixture(), {
+    FEEDBACK_TARGETS_JSON: JSON.stringify([{ id: "hook", url: hook }]),
+  });
+  const route = `${app.path}/feedback`;
+  expect((await app.put(`${app.path}/agent`, { id: "reviewer", name: "Reviewer" })).status).toBe(
+    200,
+  );
+  const initial = await app.post(route, { targetId: "hook", expectedAgentId: "reviewer" });
+  expect(initial.status).toBe(502);
+  const failed = feedbackDelivery.parse(await initial.json());
+  expect(failed).toMatchObject({ status: "failed", attempts: 1 });
+  const retry = `${route}/${failed.deliveryId}/retry`;
+
+  expect((await app.patch(app.path, { agentId: null })).status).toBe(200);
+  const stale = await app.post(retry, { expectedAgentId: "reviewer" });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toEqual({ error: "Board agent has changed", currentAgentId: null });
+  expect(await (await app.get(route)).json()).toEqual([failed]);
+  expect(requests).toBe(1);
+
+  const matched = await app.post(retry, { expectedAgentId: null });
+  expect(matched.status).toBe(200);
+  expect(await matched.json()).toMatchObject({
+    deliveryId: failed.deliveryId,
+    attempts: 2,
+    status: "delivered",
+  });
+  expect(requests).toBe(2);
 });
 
 test("feedback retains only the newest 50 completed deliveries and signs only with a secret", async () => {
@@ -1806,6 +1887,7 @@ test("the metadata migration preserves a pre-M2 board and scene", async () => {
     description: "",
     archivedAt: null,
     feedbackTargetId: null,
+    agentId: null,
     createdAt: expect.any(Number),
     elements: [{ id: "shape", version: 3 }],
   });
@@ -1819,6 +1901,7 @@ test("the metadata migration preserves a pre-M2 board and scene", async () => {
     { version: 6 },
     { version: 7 },
     { version: 8 },
+    { version: 9 },
   ]);
 });
 
@@ -3329,4 +3412,227 @@ test("follow-up reopen resets only done or failed parents and library stripOrigi
     ).json(),
   );
   expect(saved.elements[0]).not.toHaveProperty("customData");
+});
+
+test("agent registry checks identities and publishes binding changes to all affected boards", async () => {
+  const app = launch(await fixture());
+  const cookie = await browserIdentity(app.base);
+  const browser = { Cookie: cookie, Origin: app.base, "Content-Type": "application/json" };
+  const registry = "/api/agents";
+  const route = `${registry}/reviewer`;
+  const create = { name: "  Reviewer  ", group: "  Tasks ", kind: " worker ", ref: "queue-a" };
+  expect((await fetch(app.base + registry)).status).toBe(401);
+  const rejected = await fetch(app.base + route, {
+    method: "PUT",
+    headers: browser,
+    body: JSON.stringify(create),
+  });
+  expect(rejected.status).toBe(403);
+  expect(await rejected.json()).toEqual({
+    error: "Bearer token is required for agent registration",
+  });
+  expect((await fetch(app.base + route, { method: "DELETE", headers: browser })).status).toBe(403);
+  expect((await app.put(route, { ...create, link: "javascript:alert(1)" })).status).toBe(400);
+  expect((await app.put(route, { ...create, targetId: "missing" })).status).toBe(400);
+  expect((await app.put(route, { ...create, ref: "data:image/png;base64,abc" })).status).toBe(400);
+  const registered = await app.put(route, { ...create, link: "https://agent.example/session" });
+  expect(registered.status).toBe(200);
+  const agent = agentSession.parse(await registered.json());
+  expect(agent).toMatchObject({
+    id: "reviewer",
+    name: "Reviewer",
+    group: "Tasks",
+    kind: "worker",
+    ref: "queue-a",
+    link: "https://agent.example/session",
+    targetId: null,
+  });
+  expect(await (await fetch(app.base + registry, { headers: browser })).json()).toEqual([agent]);
+
+  const other = boardMetadata.parse(
+    await (await app.post("/api/boards", { name: "Other" })).json(),
+  );
+  const first = await connect(app.base, 0, cookie);
+  const second = await connect(app.base, 0, cookie, other.id);
+  const event = (boardId: string, current: typeof agent | null) => ({
+    type: "board:agent" as const,
+    boardId,
+    agentId: current?.id ?? null,
+    agent: current,
+  });
+  expect((await app.patch(app.path, { agentId: "missing" })).status).toBe(400);
+  expect((await app.snapshot()).agentId).toBeNull();
+  const bound = await fetch(app.base + app.path, {
+    method: "PATCH",
+    headers: browser,
+    body: JSON.stringify({ agentId: agent.id }),
+  });
+  expect(bound.status).toBe(200);
+  expect(await bound.json()).toMatchObject({ agentId: agent.id, revision: 0 });
+  expect(await first.next("board:agent")).toEqual(event("default", agent));
+
+  const attached = await app.put(`/api/boards/${other.id}/agent`, {
+    id: agent.id,
+    name: "New name",
+  });
+  expect(attached.status).toBe(200);
+  const current = agentSession.parse((await attached.json()).agent);
+  expect(current).toMatchObject({ createdAt: agent.createdAt, name: "New name", group: null });
+  expect(await first.next("board:agent")).toEqual(event("default", current));
+  expect(await second.next("board:agent")).toEqual(event(other.id, current));
+
+  const refreshed = agentSession.parse(await (await app.put(route, { name: "Ready" })).json());
+  expect(await first.next("board:agent")).toEqual(event("default", refreshed));
+  expect(await second.next("board:agent")).toEqual(event(other.id, refreshed));
+  expect(await app.snapshot()).toMatchObject({ agentId: agent.id, revision: 0 });
+  expect(await (await app.get("/api/boards")).json()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: "default", agentId: agent.id }),
+      expect.objectContaining({ id: other.id, agentId: agent.id }),
+    ]),
+  );
+
+  expect((await app.patch(app.path, { agentId: null })).status).toBe(200);
+  expect(await first.next("board:agent")).toEqual(event("default", null));
+  expect((await app.remove(route)).status).toBe(204);
+  expect(await second.next("board:agent")).toEqual(event(other.id, null));
+  expect(await (await app.get(`/api/boards/${other.id}`)).json()).toMatchObject({ agentId: null });
+  expect((await app.remove(route)).status).toBe(404);
+  expect(await (await app.get(registry)).json()).toEqual([]);
+});
+
+test("unbound-only agent deletion keeps sessions with board bindings", async () => {
+  const app = launch(await fixture());
+  const route = "/api/agents/reviewer?unboundOnly=true";
+  expect((await app.put(`${app.path}/agent`, { id: "reviewer", name: "Reviewer" })).status).toBe(
+    200,
+  );
+
+  const bound = await app.remove(route);
+  expect(bound.status).toBe(409);
+  expect(await bound.json()).toEqual({ error: "Agent is bound to a board" });
+  expect((await app.snapshot()).agentId).toBe("reviewer");
+  expect(await (await app.get("/api/agents")).json()).toMatchObject([{ id: "reviewer" }]);
+
+  expect((await app.patch(app.path, { agentId: null })).status).toBe(200);
+  expect((await app.remove(route)).status).toBe(204);
+  expect(await (await app.get("/api/agents")).json()).toEqual([]);
+});
+
+test("patching a board agent checks the current binding before applying changes", async () => {
+  const app = launch(await fixture());
+  expect((await app.put("/api/agents/reviewer", { name: "Reviewer" })).status).toBe(200);
+  const bound = await app.patch(app.path, { agentId: "reviewer", expectedAgentId: null });
+  expect(bound.status).toBe(200);
+  expect(await bound.json()).toMatchObject({ agentId: "reviewer" });
+
+  const before = await app.snapshot();
+  const stale = await app.patch(app.path, {
+    agentId: null,
+    expectedAgentId: "previous",
+    name: "Stale edit",
+  });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toEqual({
+    error: "Board agent has changed",
+    currentAgentId: "reviewer",
+  });
+  expect(await app.snapshot()).toEqual(before);
+
+  const unbound = await app.patch(app.path, { agentId: null, expectedAgentId: "reviewer" });
+  expect(unbound.status).toBe(200);
+  expect(await unbound.json()).toMatchObject({ agentId: null });
+});
+
+test("MCP detach on an unbound board preserves its timestamp and skips the board event", async () => {
+  const directory = await fixture();
+  const app = launch(directory);
+  using db = new Database(join(directory, databaseName));
+  db.run("UPDATE boards SET updated_at = 1 WHERE id = 'default'");
+  const socket = await connect(app.base, 0, await browserIdentity(app.base));
+  const response = await app.post("/mcp", {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "detach_agent", arguments: { boardId: "default" } },
+  });
+  expect(response.status).toBe(200);
+  const { result } = (await response.json()) as { result: { content: [{ text: string }] } };
+  expect(JSON.parse(result.content[0].text)).toMatchObject({
+    board: { id: "default", agentId: null, updatedAt: 1 },
+    changed: false,
+  });
+  expect(db.query("SELECT updated_at FROM boards WHERE id = 'default'").get()).toEqual({
+    updated_at: 1,
+  });
+
+  // The next event must come from the attach, even if an earlier event is still in flight.
+  expect((await app.put(`${app.path}/agent`, { id: "reviewer", name: "Reviewer" })).status).toBe(
+    200,
+  );
+  expect(await socket.next("board:agent")).toMatchObject({ agentId: "reviewer" });
+});
+
+test("loopback agent registration prunes stale unbound sessions and caps new inserts", async () => {
+  const directory = await fixture();
+  const app = launch(directory, { AUTH_MODE: "none" });
+  const register = (id: string, name = id) =>
+    fetch(`${app.base}/api/agents/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+  expect((await register("stale")).status).toBe(200);
+  expect((await register("bound")).status).toBe(200);
+  expect((await app.patch(app.path, { agentId: "bound" })).status).toBe(200);
+  using db = new Database(join(directory, databaseName));
+  const recent = Date.now() - 29 * 24 * 60 * 60 * 1000;
+  const stale = recent - 2 * 24 * 60 * 60 * 1000;
+  db.run("UPDATE agents SET updated_at = ?", [stale]);
+  db.transaction(() => {
+    const insert = db.query(
+      "INSERT INTO agents (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    );
+    for (let i = 0; i < 198; i++) insert.run(`recent-${i}`, "Recent", recent, recent);
+  })();
+  expect((await register("fresh")).status).toBe(200);
+  const capped = await register("extra");
+  expect(capped.status).toBe(409);
+  expect((await register("fresh", "Renamed")).status).toBe(200);
+  const sessions = agentSession.array().parse(await (await fetch(`${app.base}/api/agents`)).json());
+  expect(sessions).toHaveLength(200);
+  expect(sessions.slice(0, 3).map(({ id }) => id)).toEqual(["fresh", "recent-197", "recent-196"]);
+  expect(sessions.at(-1)?.id).toBe("bound");
+  expect(sessions.some(({ id }) => id === "stale" || id === "extra")).toBe(false);
+  expect((await app.snapshot()).agentId).toBe("bound");
+});
+
+test("concurrent task claims commit and broadcast only one update", async () => {
+  const app = launch(await fixture());
+  const peer = await connect(app.base, 0, await browserIdentity(app.base));
+  const task = boardComment.parse(
+    await (
+      await app.post(`${app.path}/comments`, {
+        kind: "ai_task",
+        body: "Trace the diagram",
+      })
+    ).json(),
+  );
+  await peer.next("comment:created");
+  const route = `${app.path}/comments/${task.id}`;
+  const claims = await Promise.all(
+    ["first", "second"].map((body) =>
+      app.patch(route, { expectedStatus: "open", status: "working", body }),
+    ),
+  );
+  expect(claims.map(({ status }) => status).sort()).toEqual([200, 409]);
+  expect(await claims.find(({ status }) => status === 409)?.json()).toEqual({
+    error: "Comment status has changed",
+    currentStatus: "working",
+  });
+  const claimed = boardComment.parse(await claims.find(({ status }) => status === 200)?.json());
+  expect(await peer.next("comment:updated")).toMatchObject({ comment: claimed });
+  expect(await (await app.get(`${app.path}/comments`)).json()).toEqual([claimed]);
+  expect((await app.patch(route, { expectedStatus: "working", status: "done" })).status).toBe(200);
+  expect(await peer.next("comment:updated")).toMatchObject({ comment: { status: "done" } });
 });

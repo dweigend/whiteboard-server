@@ -1,10 +1,12 @@
 import { z } from "zod";
 import {
   agentBatchInput,
+  attachAgentInput,
   boardFilters,
   commentFilters,
   createBoard,
   createProject,
+  detachAgentOptions,
   discardOriginOptions,
   elementFilters,
   hasValidCommentAnchor,
@@ -33,6 +35,18 @@ export const mcpTools = {
   list_boards: tool(
     "List boards, optionally filtered by project, archive status, or name.",
     boardFilters,
+  ),
+  list_agents: {
+    ...tool("List registered agent sessions.", z.object({}).strict()),
+    annotations: { readOnlyHint: true },
+  },
+  attach_agent: tool(
+    "Register an agent session and bind it to a board.",
+    attachAgentInput.extend(boardId),
+  ),
+  detach_agent: tool(
+    "Clear a board’s agent binding, optionally checking the current agent ID.",
+    detachAgentOptions.extend(boardId),
   ),
   list_library: {
     ...tool(
@@ -74,7 +88,7 @@ export const mcpTools = {
       .refine(hasValidCommentReopen, "Reopening requires parentId"),
   ),
   update_comment: tool(
-    "Edit a comment, update an AI task status or snapshot, or resolve or reopen a thread.",
+    "Edit a comment, update an AI task status or snapshot, or resolve or reopen a thread. Set expectedStatus to guard the update against concurrent changes.",
     patchCommentInput.extend(commentId).superRefine(validateCommentPatch),
   ),
   delete_comment: tool("Delete a board comment.", z.object(commentId).strict()),

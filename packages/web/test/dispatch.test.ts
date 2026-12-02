@@ -6,9 +6,13 @@ import {
   PROMPT_LIMIT,
   dispatchTask,
   dispatches,
+  handoffNote,
+  isFor,
   jsonTarget,
   readDispatches,
   refreshDispatch,
+  removeDispatch,
+  resolveRoute,
   saveDispatch,
   sending,
   taskKey,
@@ -85,6 +89,40 @@ test("only JSON targets start agents, and the board's target comes first", () =>
   expect(jsonTarget(undefined, targets)?.id).toBe("a");
   expect(jsonTarget(undefined, targets.slice(0, 1))).toBeUndefined();
   expect(jsonTarget(undefined, [])).toBeUndefined();
+
+  // The agent's own target comes before both, if it can start an agent.
+  const board = { feedbackTargetId: "a" };
+  expect(jsonTarget(board, targets, { targetId: "b" })?.id).toBe("b");
+  for (const targetId of ["form", "removed", null]) {
+    expect(jsonTarget({ feedbackTargetId: "b" }, targets, { targetId })?.id).toBe("b");
+  }
+});
+
+test("the target of an agent that isn't known yet is loaded", async () => {
+  const json = ["a", "b"].map((id) => ({ id, name: id, format: "json" as const }));
+  const board = { feedbackTargetId: "a", agentId: "reviewer" };
+  const reviewer = { id: "reviewer", name: "Reviewer", targetId: "b", createdAt: 1, updatedAt: 1 };
+  const requests = respond([200, [reviewer]], [200, []]);
+  expect((await resolveRoute("board", board, json, []))?.targetId).toBe("b");
+  expect((await resolveRoute("board", board, json, undefined))?.targetId).toBe("a");
+  expect(requests.map(({ url }) => url)).toEqual(["/api/agents", "/api/agents"]);
+  // Nothing to load without an agent or without a choice.
+  const unbound = { ...board, agentId: null };
+  expect((await resolveRoute("board", unbound, json, undefined))?.targetId).toBe("a");
+  expect((await resolveRoute("board", board, json.slice(1), undefined))?.targetId).toBe("b");
+  expect(requests).toHaveLength(2);
+});
+
+test("a handoff lists a limited number of shortened tasks", () => {
+  const tasks = Array.from({ length: 25 }, (_, index) => ({
+    id: `${index}`.padStart(128, "x"),
+    body: `${"🖍".repeat(130)}\nEnd`,
+  }));
+  const note = sendFeedback.parse({ note: handoffNote(tasks) }).note;
+  expect(note).toContain("25 open tasks:\n");
+  expect(note).toContain(`- ${tasks[19]?.id}: ${"🖍".repeat(120)}…\n- and 5 more\n`);
+  expect(note).not.toContain("End");
+  expect(note).not.toContain(tasks[20]?.id ?? "");
 });
 
 test("the longest prompt and its instructions fit into a note", () => {
@@ -129,6 +167,67 @@ test("a board that changed meanwhile loses only the position of the screenshot",
   expect(dispatches.get().a?.state).toBe("delivered");
 });
 
+test("a message for an earlier agent is dropped without a failure", async () => {
+  const changed = { error: "Board agent has changed", currentAgentId: null };
+  const reported: unknown[] = [];
+  const report = (error: unknown) => String(reported.push(error));
+  const guarded = payload("a", { expectedAgentId: "planner", expectedRevision: 4 });
+  const dispatch: Dispatch = {
+    ...{ state: "unsent", error: "", payload: guarded },
+    agentId: "planner",
+  };
+  let requests = respond([409, changed]);
+  await dispatchTask("board", "a", dispatch, report);
+  // Leaving out the revision wouldn't help.
+  expect(requests.map(({ body }) => body)).toEqual([guarded]);
+  expect([dispatches.get(), readDispatches(), reported]).toEqual([{}, {}, []]);
+  expect(sending.get().size).toBe(0);
+
+  // The agent still has to match after the board has changed.
+  requests = respond([409, { error: "Changed", currentRevision: 5 }], [409, changed]);
+  await dispatchTask("board", "a", dispatch, report);
+  expect(requests.map(({ body }) => (body as FeedbackInput).expectedAgentId)).toEqual([
+    "planner",
+    "planner",
+  ]);
+  expect([dispatches.get(), readDispatches(), reported]).toEqual([{}, {}, []]);
+
+  // Another tab got a receipt meanwhile.
+  const receiptOnly: Dispatch = { state: "delivered", error: "", deliveryId: "delivery" };
+  respond([409, changed]);
+  const refused = dispatchTask("board", "a", dispatch, report);
+  saveDispatch("a", receiptOnly);
+  await refused;
+  expect(readDispatches()).toEqual({ a: receiptOnly });
+});
+
+test("a dispatch keeps its agent, and one without a known agent finds it", async () => {
+  respond([502, receipt({ status: "failed" })], [200, receipt()]);
+  await dispatchTask("board", "a", { ...unsent("a"), agentId: "planner" }, message);
+  const failed = readDispatches().a;
+  expect(failed).toMatchObject({ state: "failed", agentId: "planner" });
+  if (!failed) throw new Error("Missing dispatch");
+  await dispatchTask("board", "a", failed, message);
+  expect(readDispatches().a).toMatchObject({ state: "delivered", agentId: "planner" });
+  respond();
+  await dispatchTask("board", "b", { ...unsent("b"), agentId: "planner" }, message);
+  expect(readDispatches().b).toMatchObject({ state: "unconfirmed", agentId: "planner" });
+
+  const { targetId, ...unresolved } = payload("c");
+  const requests = respond([200, receipt()]);
+  await dispatchTask(
+    "board",
+    "c",
+    { state: "unsent", error: "", payload: unresolved },
+    message,
+    { feedbackTargetId: null, agentId: "reviewer" },
+    [{ id: "agent", name: "Agent", format: "json" }],
+  );
+  expect(requests[0]?.body).toEqual({ ...unresolved, targetId, expectedAgentId: "reviewer" });
+  expect(sendFeedback.safeParse(requests[0]?.body).success).toBe(true);
+  expect(readDispatches().c).toMatchObject({ state: "delivered", agentId: "reviewer" });
+});
+
 test("a lost response stays unconfirmed until the same key has a receipt", async () => {
   const requests = respond(undefined, [400, { error: "Unknown target" }], [200, receipt()]);
   for (const error of ["The server can't be reached. Check your connection.", "Unknown target"]) {
@@ -170,6 +269,51 @@ test("a failed delivery is retried and follows what other tabs do", async () => 
   expect(none).toEqual([]);
 });
 
+test("a retry drops a stale receipt without reporting an error", async () => {
+  const report = () => {
+    throw new Error("Binding conflicts should be silent");
+  };
+  for (const agentId of ["planner", null]) {
+    const failed: Dispatch = { state: "failed", error: "503", deliveryId: "delivery", agentId };
+    saveDispatch("a", failed);
+    const requests = respond([
+      409,
+      { error: "Board agent has changed", currentAgentId: "reviewer" },
+    ]);
+    await dispatchTask("board", "a", failed, report);
+    expect(requests).toEqual([
+      { url: "/api/boards/board/feedback/delivery/retry", body: { expectedAgentId: agentId } },
+    ]);
+    expect(readDispatches()).toEqual({});
+    expect(dispatches.get()).toEqual({});
+  }
+});
+
+test("a payload with an unknown binding can be retried for any agent", () => {
+  for (const binding of ["reviewer", null, undefined]) {
+    expect(isFor(unsent("a"), binding)).toBe(true);
+  }
+  expect(isFor({ ...unsent("a"), agentId: null }, "reviewer")).toBe(false);
+  expect(isFor({ state: "failed", error: "", deliveryId: "delivery" }, "reviewer")).toBe(false);
+});
+
+test("writes do not restore dispatches another tab removed", () => {
+  saveDispatch("a", unsent("a"));
+  saveDispatch("b", unsent("b"));
+  const stale = dispatches.get();
+  removeDispatch("a");
+  dispatches.set(stale);
+  saveDispatch("c", unsent("c"));
+  expect(readDispatches()).toEqual({ b: unsent("b"), c: unsent("c") });
+
+  const stillStale = dispatches.get();
+  removeDispatch("b");
+  dispatches.set(stillStale);
+  removeDispatch("c");
+  expect(readDispatches()).toEqual({});
+  expect(dispatches.get()).toEqual({});
+});
+
 test("a receipt wins over a failure that another tab reports later", () => {
   saveDispatch("a", { state: "delivered", error: "", deliveryId: "delivery" });
   saveDispatch("a", unsent("a"));
@@ -184,6 +328,10 @@ test("dispatches are bounded and survive damaged or blocked storage", () => {
   const [key = ""] = items.keys();
   const damaged = {
     ok: unsent("ok"),
+    unbound: { ...unsent("a"), agentId: null },
+    bound: { ...unsent("a"), agentId: "planner" },
+    agent: { ...unsent("a"), agentId: 7 },
+    agentName: { ...unsent("a"), agentId: "not valid" },
     text: "x",
     empty: null,
     state: { ...unsent("a"), state: "sent" },
@@ -191,7 +339,7 @@ test("dispatches are bounded and survive damaged or blocked storage", () => {
     receipt: { state: "failed", error: "" },
   };
   items.set(key, JSON.stringify(damaged));
-  expect(Object.keys(readDispatches())).toEqual(["ok"]);
+  expect(Object.keys(readDispatches())).toEqual(["ok", "unbound", "bound"]);
   for (const value of ["null", "{"]) {
     items.set(key, value);
     expect(readDispatches()).toEqual({});

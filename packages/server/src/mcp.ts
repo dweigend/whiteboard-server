@@ -109,7 +109,11 @@ export function createMcpHandler(handlers: ToolHandlers, reserve: (bytes: number
     allowance--;
   }
 
-  async function handle(raw: unknown, accept: string | null) {
+  async function handle(
+    raw: unknown,
+    accept: string | null,
+    authorizeTool?: (name: string) => void,
+  ) {
     if (mcpResponse.safeParse(raw).success) return new Response(null, { status: 202 });
 
     const parsed = mcpRequest.safeParse(raw);
@@ -146,6 +150,7 @@ export function createMcpHandler(handlers: ToolHandlers, reserve: (bytes: number
           const call = calls.get(input.data.name as ToolName);
           if (!call) return failure(id, -32602, "Unknown tool");
           try {
+            authorizeTool?.(input.data.name);
             limitToolCalls();
             const result = await call(input.data.arguments);
             return success(id, { content: content(result), structuredContent: result });
@@ -162,7 +167,7 @@ export function createMcpHandler(handlers: ToolHandlers, reserve: (bytes: number
     }
   }
 
-  return async (request: Request) => {
+  return async (request: Request, authorizeTool?: (name: string) => void) => {
     const version = request.headers.get(mcpProtocolHeader);
     if (version !== null && !versions.some((supported) => supported === version)) {
       return failure(null, -32600, "Unsupported MCP protocol version", 400);
@@ -172,7 +177,11 @@ export function createMcpHandler(handlers: ToolHandlers, reserve: (bytes: number
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
     }
     try {
-      return await withJson(request, (raw) => handle(raw, request.headers.get("accept")), reserve);
+      return await withJson(
+        request,
+        (raw) => handle(raw, request.headers.get("accept"), authorizeTool),
+        reserve,
+      );
     } catch (error) {
       if (error instanceof InvalidJsonError) return failure(null, -32700, error.message, 400);
       throw error;

@@ -10,9 +10,11 @@ import {
   contentBounds,
   feedbackDeliverySelection,
   originOf,
+  type retryFeedback,
   type sendFeedback,
 } from "@whiteboard/shared";
 import type { z } from "zod";
+import type { Agents } from "./agents";
 import type { Assets } from "./assets";
 import { type Boards, summarizeReferenceFrames } from "./boards";
 import type { Comments } from "./comments";
@@ -109,6 +111,7 @@ export class Feedback {
     private readonly boards: Boards,
     private readonly comments: Comments,
     private readonly assets: Assets,
+    private readonly agents: Agents,
     targets: FeedbackTargetConfig[],
     private readonly base?: string,
   ) {
@@ -217,6 +220,7 @@ export class Feedback {
     const screenshot = pngSha256 ? this.assets.screenshot(pngSha256).asset : undefined;
     const screenshotScope = pngSha256 ? (input.screenshotScope ?? "board") : "none";
     const bounds = selectedBounds(scene.elements, input.selectedIds);
+    const bound = scene.agentId ? this.agents.get(scene.agentId) : null;
     return {
       schemaVersion: 1,
       deliveryId,
@@ -225,6 +229,7 @@ export class Feedback {
       boardName: scene.name,
       boardUrl: this.publicUrl(`boards/${scene.id}`),
       boardRevision: scene.revision,
+      agent: bound ? { id: bound.id, name: bound.name, ref: bound.ref } : null,
       note: input.note,
       selectedIds: input.selectedIds,
       selectionBounds: bounds && {
@@ -255,6 +260,9 @@ export class Feedback {
         if (receipt) return { receipt };
       }
       const board = this.boards.getBoard(boardId);
+      if (input.expectedAgentId !== undefined && board.agentId !== input.expectedAgentId) {
+        throw new HttpError(409, "Board agent has changed", { currentAgentId: board.agentId });
+      }
       const scene = this.boards.read(board);
       if (input.expectedRevision !== undefined && input.expectedRevision !== scene.revision) {
         throw new HttpError(409, "Board revision has changed", { currentRevision: scene.revision });
@@ -282,9 +290,13 @@ export class Feedback {
     })();
   }
 
-  retry(board: string, id: string) {
+  retry(boardId: string, id: string, input: z.output<typeof retryFeedback>) {
     return this.db.transaction(() => {
-      const delivery = this.get(board, id);
+      const board = this.boards.getBoard(boardId);
+      if (input.expectedAgentId !== undefined && board.agentId !== input.expectedAgentId) {
+        throw new HttpError(409, "Board agent has changed", { currentAgentId: board.agentId });
+      }
+      const delivery = this.get(boardId, id);
       if (delivery.envelopeJson === "") throw new HttpError(404, "Feedback delivery not found");
       if (delivery.status !== "failed")
         throw new HttpError(409, "Only failed deliveries can be retried");
@@ -295,7 +307,7 @@ export class Feedback {
         [Date.now(), id],
       );
       return {
-        ...this.get(board, id),
+        ...this.get(boardId, id),
         signAfter: secret ? (Math.floor(delivery.updatedAt / 1000) + 1) * 1000 : undefined,
       };
     })();

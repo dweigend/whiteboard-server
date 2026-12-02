@@ -1,14 +1,22 @@
-import type { BoardComment, BoardMetadata, FeedbackTarget } from "@whiteboard/shared";
+import type { AgentSession, BoardComment, BoardMetadata, FeedbackTarget } from "@whiteboard/shared";
 import { createComment, uploadAsset } from "./api";
 import type { Editor } from "./canvas";
 import { OPERATOR, type Pin } from "./comments";
 import {
+  type Dispatch,
   type PendingFeedbackInput,
-  dispatchTask,
-  resolveJsonTarget,
+  deliver,
+  dispatches,
+  handoffKey,
+  handoffNote,
+  needsRetry,
+  removeDispatch,
+  resolveRoute,
   saveDispatch,
+  sending,
   taskKey,
   taskNote,
+  whileSending,
 } from "./dispatch";
 import {
   SCREENSHOT_PADDING,
@@ -37,6 +45,7 @@ export type TaskContext = {
   boardId: string;
   board: BoardMetadata | undefined;
   targets: FeedbackTarget[] | undefined;
+  agents: AgentSession[] | undefined;
   editor: Editor;
   report: (error: unknown) => string;
   onCreated: (comment: BoardComment) => void;
@@ -67,18 +76,19 @@ async function upload(captured: Snapshot | undefined) {
 
 /** Tells the configured agent about a task. Without a JSON target, agents poll over MCP. */
 async function notify(
-  { boardId, board, targets, editor, report }: TaskContext,
+  { boardId, targets, agents, editor, report }: TaskContext,
   comment: BoardComment,
   pin: Pick<Pin, "id" | "threadId">,
   target: Target,
   captured: Snapshot | undefined,
 ) {
   let targetId: string | undefined;
+  let agentId: string | null | undefined;
   let lookupError: unknown;
   try {
-    const agent = await resolveJsonTarget(boardId, board, targets);
-    if (!agent) return;
-    targetId = agent.id;
+    const route = await resolveRoute(boardId, undefined, targets, agents);
+    if (!route) return;
+    ({ targetId, agentId } = route);
   } catch (failure) {
     lookupError = failure;
   }
@@ -88,6 +98,7 @@ async function notify(
   const selected = target.type === "selection" && target.ids.length <= SELECTION_LIMIT;
   const payload: PendingFeedbackInput = {
     ...(targetId && { targetId }),
+    ...(agentId !== undefined && { expectedAgentId: agentId }),
     note: taskNote(comment.body, pin),
     idempotencyKey: taskKey(comment.id),
     selectedIds: selected
@@ -112,18 +123,78 @@ async function notify(
       state: "unsent",
       error: report(lookupError) || "Sign in, then try again.",
       payload,
+      agentId,
     });
     return;
   }
-  saveDispatch(comment.id, { state: "unsent", error: "Sending was interrupted.", payload });
-  await dispatchTask(
-    boardId,
-    comment.id,
-    { state: "unsent", error: "", payload },
-    report,
-    board,
-    targets,
-  );
+  const dispatch: Dispatch = {
+    state: "unsent",
+    error: "Sending was interrupted.",
+    payload,
+    agentId,
+  };
+  await whileSending(comment.id, async () => {
+    saveDispatch(comment.id, dispatch);
+    if (await deliver(boardId, comment.id, dispatch, report)) {
+      // The board changed after the lookup. Resolve the route again with the same task key.
+      const { targetId, expectedAgentId, ...unrouted } = payload;
+      const retry = { ...dispatch, payload: unrouted, agentId: undefined };
+      saveDispatch(comment.id, retry);
+      await deliver(boardId, comment.id, retry, report);
+    }
+  });
+}
+
+/** Switches back to an agent while its earlier handoff, which may be refused, is on its way. */
+const repeatedHandoffs = new Map<string, () => Promise<void>>();
+
+/** Wakes a newly assigned agent if tasks are waiting for it. The board must be assigned already. */
+export async function handOff(
+  context: TaskContext,
+  agent: AgentSession,
+  pins: readonly Pin[],
+): Promise<void> {
+  const { boardId, board, targets, editor, report } = context;
+  const agentId = agent.id;
+  const tasks = pins.filter(({ kind, status }) => kind === "ai_task" && status === "open");
+  const key = handoffKey(boardId, agentId);
+  if (!tasks.length) return;
+  if (sending.get().has(key)) {
+    repeatedHandoffs.set(key, () => handOff(context, agent, pins));
+    return;
+  }
+  repeatedHandoffs.delete(key);
+  const payload: PendingFeedbackInput = {
+    // Without a key, because the same agent can take over again later.
+    note: handoffNote(tasks),
+    selectedIds: [],
+    screenshotScope: "none",
+    expectedAgentId: agentId,
+  };
+  const dispatch: Dispatch = {
+    state: "unsent",
+    error: "Sending was interrupted.",
+    payload,
+    agentId,
+  };
+  // Failures from now on can be about something that this handoff doesn't cover.
+  const covered = tasks
+    .flatMap(({ id, replies }) => [id, ...replies.map((reply) => reply.id)])
+    .filter((id) => needsRetry(dispatches.get()[id]));
+  // Saving the board can take a while, and no earlier failure should show up meanwhile.
+  await whileSending(key, async () => {
+    // The receipt of an earlier handoff would hide a failure of this one.
+    removeDispatch(key);
+    saveDispatch(key, dispatch);
+    await editor.sync.flush(2000);
+    await deliver(boardId, key, dispatch, report, board && { ...board, agentId }, targets, [agent]);
+    if (dispatches.get()[key]?.state !== "delivered") return;
+    for (const id of covered) {
+      if (needsRetry(dispatches.get()[id]) && !sending.get().has(id)) removeDispatch(id);
+    }
+  });
+  // The server refused it, but the board has this agent again.
+  if (!dispatches.get()[key]) await repeatedHandoffs.get(key)?.();
 }
 
 /** Saves a task and then tells the agent. Returns immediately, so drawing can continue. */
