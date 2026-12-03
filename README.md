@@ -1,6 +1,6 @@
 # whiteboard-server
 
-Whiteboard Server is a self-hosted, canvas-first Excalidraw app for drawing and working with agents. The canvas fills the window, and edits sync across browsers and agents in real time.
+Whiteboard Server is my personal, self-hosted Excalidraw setup. I built it to make it easier to work with AI agents on an infinite canvas. The canvas fills the window, and edits sync across browsers and agents in real time.
 
 Bun serves the web app and API, SQLite stores boards, and WebSockets carry live edits. The Docker Compose service has a 512 MiB memory cap. The server runs without a headless browser or embedded LLM keys. Agents connect over HTTP and can work while the board is closed. [Deployment guide](docs/DEPLOYMENT.md)
 
@@ -11,17 +11,17 @@ Bun serves the web app and API, SQLite stores boards, and WebSockets carry live 
 - **Collect moodboard references.** Press **Shift+I** and click to set an Insertion Mark. Imported images are resized and placed in a grid, with their source and dominant colors recorded. The [Whiteboard Collector](extensions/browser-collector/) extension adds per-window Board Mode, a 300 ms hold-to-collect gesture, and region capture. Moodboard reference frames make collections discoverable in agent summaries, and the server-backed library keeps reusable elements available across browsers.
 - **Edit boards from an agent or script.** Connect to Streamable HTTP at `/mcp`, use the stateless CLI and MCP stdio bridge, or call the REST API. Turn Mermaid diagrams into editable board elements with `import_mermaid`, or import existing `.tldr` and `.tldraw` drawings with the standalone MIT importer.
 
-![API Architecture board with a four-step request flow, a palette reference frame, and the AI tasks queue showing a bound agent and microphone](docs/images/magic-pen-agents.png)
+![Dark API Architecture board with callouts for the bound Design Agent, the voice and Mermaid prompt, and the Brand Palette reference frame](docs/images/magic-pen-agents.png)
 
-*See the bound agent and queued work, then type or dictate a new task.*
+*See which agent is bound, type or dictate a task, and use `@[Brand Palette]` to give it a reference.*
 
-![Coastal Moodboard with three illustrations arranged in a reference frame, a violet insertion mark, and the Collector popup with Board Mode enabled](docs/images/moodboard-collector.png)
+![Dark Coastal Moodboard with three collected illustrations, a violet insertion mark, a Color & Light reference frame, and the Collector popup in Board Mode](docs/images/moodboard-collector.png)
 
-*Set an insertion mark for a new collection or send images straight to a reference frame. The Collector sizes and arranges them in a grid.*
+*Collect images at an insertion mark or send them to a reference frame for `/style`. The Collector sizes the images and records their dominant colors.*
 
-![Boards popover with two projects and a copy-link button next to the active board, alongside a Library panel with three reusable diagram elements](docs/images/boards-library.png)
+![Dark System Overview board with callouts for its copy-link button and the three reusable diagram blocks in the personal Library](docs/images/boards-library.png)
 
-*Copy a board link from the Boards list and reuse saved diagram elements from your personal library.*
+*Copy a board link to attach an agent. Reuse diagram blocks from the personal Library or through MCP.*
 
 ## Mermaid imports
 
